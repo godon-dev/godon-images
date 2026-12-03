@@ -12,6 +12,7 @@ mod positions;
 mod probe_curves;
 mod seek_plan;
 mod steer;
+mod stream_fit;
 mod trial_reader;
 mod wish_book;
 
