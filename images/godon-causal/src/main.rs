@@ -33,6 +33,7 @@ use tower_http::cors::CorsLayer;
 use detector::{CfarDetector, EdgeDetector};
 use graph::{CausalGraph, CausalNode};
 use serde_json::Value;
+use stream_fit::{StreamRow, TenderBuffer, STREAM_MAX_AGE_SECS, STREAM_MAX_ROWS};
 use trial_reader::{mad, TrialReader};
 
 // ─── App State ──────────────────────────────────────────────────────
@@ -52,6 +53,10 @@ struct AppState {
     /// Persisted in outcome_anchors with group kept as provenance,
     /// loaded at boot, refreshed by every probe's pause window.
     anchors: RwLock<HashMap<(String, String), (f64, f64)>>,
+    /// The stream (keeping chain 1): every tender's published rows, per (group, tender),
+    /// bounded in memory — the live window the fit runs on (chain 2). Nothing here
+    /// touches a database; the capture snapshots and the logs stay the record.
+    stream: RwLock<HashMap<(String, String), TenderBuffer<StreamRow>>>,
     /// The local ground (rung 5): ambience entries per (group, tender,
     /// param, channel, baseline) — the own-effects measured where the
     /// tender lives. Write-through on bank, boot-restored, curves
@@ -290,6 +295,7 @@ impl AppState {
             curves: RwLock::new(probe_curves::CurveRegistry::new()),
             ambiences: ambiences::AmbienceRegistry::new(),
             anchors: RwLock::new(HashMap::new()),
+            stream: RwLock::new(HashMap::new()),
             wander: RwLock::new(HashMap::new()),
             tables_ensured: std::sync::atomic::AtomicBool::new(false),
             walker_state: tokio::sync::OnceCell::new(),
@@ -410,6 +416,72 @@ impl AppState {
 }
 
 // ─── Handlers ───────────────────────────────────────────────────────
+
+/// The stream's receive end (keeping chain 1): one row per trial per tender, into a
+/// bounded in-memory buffer keyed by (group, tender). Nothing is written anywhere; the
+/// capture snapshots and the logs stay the record.
+async fn post_stream(
+    State(state): State<Arc<AppState>>,
+    Json(row): Json<StreamRow>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if row.group_id.is_empty() || row.tender_id.is_empty() || !row.t.is_finite() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "group_id, tender_id and a finite t are required"
+            })),
+        ));
+    }
+    let key = (row.group_id.clone(), row.tender_id.clone());
+    let count = {
+        let mut stream = state.stream.write().await;
+        // a tender gone quiet for longer than the age bound takes its buffer with it
+        let now = row.t;
+        stream.retain(|_, b| b.last().is_none_or(|r| now - r.t <= STREAM_MAX_AGE_SECS));
+        let name = format!("{}/{}", key.0, key.1);
+        let buf = stream
+            .entry(key)
+            .or_insert_with(|| TenderBuffer::new(name, STREAM_MAX_ROWS, STREAM_MAX_AGE_SECS));
+        buf.push(row);
+        buf.len()
+    };
+    Ok(Json(serde_json::json!({ "ok": true, "count": count })))
+}
+
+#[derive(serde::Deserialize)]
+struct StreamViewParams {
+    group: Option<String>,
+    last: Option<usize>,
+}
+
+/// The stream's health for one tender: count, first and last time, the largest gap, the
+/// last rows — what the room's checks read.
+async fn get_stream(
+    State(state): State<Arc<AppState>>,
+    Path(tender_id): Path<String>,
+    Query(params): Query<StreamViewParams>,
+) -> Json<serde_json::Value> {
+    let group = params
+        .group
+        .unwrap_or_else(|| connectome_store::DEFAULT_GROUP.to_string());
+    let stream = state.stream.read().await;
+    match stream.get(&(group.clone(), tender_id.clone())) {
+        None => Json(serde_json::json!({ "tender": tender_id, "group": group, "count": 0 })),
+        Some(buf) => {
+            let n = params.last.unwrap_or(20);
+            let tail = buf.tail(n);
+            Json(serde_json::json!({
+                "tender": tender_id,
+                "group": group,
+                "count": buf.len(),
+                "first_t": buf.first().map(|r| r.t),
+                "last_t": buf.last().map(|r| r.t),
+                "max_gap_s": buf.largest_gap(),
+                "last": tail,
+            }))
+        }
+    }
+}
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let graph_built = state.current_graph().await.is_some();
@@ -3252,10 +3324,59 @@ fn rows_in(
         .sum()
 }
 
+/// The gauge (keeping chain 1): one line per engine answer with its phase durations, in
+/// milliseconds since the request's entry. The instrument for every timing decision after
+/// — the answer-time rise of 2026-11-27 (0.8 s → 1.0–1.2 s) is its first case.
+#[derive(Default)]
+struct Timing {
+    t0: Option<std::time::Instant>,
+    marks: Vec<(&'static str, u128)>,
+}
+
+impl Timing {
+    /// The clock starts here, at the request's entry, so the first mark measures
+    /// everything before it.
+    fn start() -> Self {
+        Self {
+            t0: Some(std::time::Instant::now()),
+            marks: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, name: &'static str) {
+        let t0 = *self.t0.get_or_insert_with(std::time::Instant::now);
+        self.marks.push((name, t0.elapsed().as_millis()));
+    }
+
+    fn line(&self) -> String {
+        let phases: Vec<String> = self
+            .marks
+            .iter()
+            .map(|(n, ms)| format!("{n}={ms}"))
+            .collect();
+        format!(
+            "{} total={}",
+            phases.join(" "),
+            self.marks.last().map_or(0, |m| m.1)
+        )
+    }
+}
+
+/// The line is written when the gauge drops — on the answer and on every refusal alike,
+/// so a slow failure is seen as well as a slow success.
+impl Drop for Timing {
+    fn drop(&mut self) {
+        if !self.marks.is_empty() {
+            info!("characterize: timing {}", self.line());
+        }
+    }
+}
+
 async fn probe_result(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ProbeResultRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let mut timing = Timing::start();
     // Parse ISO 8601 timestamps to epoch seconds for DB queries.
     let push_start = parse_iso_to_epoch(&req.push_start).map_err(|e| {
         (
@@ -3297,6 +3418,7 @@ async fn probe_result(
     };
     let (cut, cut_kind) = resolve_cut(push_start, pause_end, ledger_cut);
     let cut_fraction = cut_fraction(push_start, pause_end, cut);
+    timing.mark("cut");
     info!(
         "characterize: cut={} fraction={:.3} sender={} param={} level={}",
         cut_kind.name(),
@@ -3321,6 +3443,7 @@ async fn probe_result(
             })),
         )
     })?;
+    timing.mark("connect");
     let push_by_recv = state
         .reader
         .read_receiver_observations(&archive, &req.group_id, &req.sender_id, push_start, cut)
@@ -3334,6 +3457,7 @@ async fn probe_result(
             )
         })?;
 
+    timing.mark("push_read");
     let pause_by_recv = state
         .reader
         .read_receiver_observations(&archive, &req.group_id, &req.sender_id, cut, pause_end)
@@ -3347,6 +3471,7 @@ async fn probe_result(
             )
         })?;
 
+    timing.mark("pause_read");
     // Union of receivers seen in either window.
     let mut receivers: Vec<String> = push_by_recv.keys().cloned().collect();
     for recv in pause_by_recv.keys() {
@@ -3591,10 +3716,12 @@ async fn probe_result(
     // the ambience this round was measured under. Assembled from
     // purely local publications; None on failure (regime unrecorded,
     // the same honesty legacy rows carry).
+    timing.mark("bank");
     let ambience_value: Option<serde_json::Value> =
         state.reader.read_standing_params(&req.group_id).await.ok();
     let ambience: Option<String> = ambience_value.as_ref().map(|v| v.to_string());
 
+    timing.mark("standing");
     // Self-curve: the sender's own node readings in the same windows
     // (its push/pause trials publish them). The pause window is the
     // sender at neutral — its median is the join baseline, banked
@@ -3612,6 +3739,7 @@ async fn probe_result(
         .await
         .unwrap_or_default();
 
+    timing.mark("self");
     let mut self_channels: Vec<(String, f64, f64)> = Vec::new();
     {
         let mut channels: Vec<String> = self_push.keys().cloned().collect();
@@ -3903,6 +4031,7 @@ async fn probe_result(
     if !writes.is_empty() {
         tokio::spawn(run_probe_writes(state.clone(), writes));
     }
+    timing.mark("answer");
     Ok(Json(answer))
 }
 
@@ -4452,6 +4581,8 @@ async fn main() {
             get(get_artifact_group).post(upload_artifact_group),
         )
         .route("/curves", get(get_curves))
+        .route("/stream", post(post_stream))
+        .route("/stream/{tender}", get(get_stream))
         .route("/positions", get(positions_view_handler))
         .route("/walk-view/{sender_id}", get(walk_view))
         .route("/ambience-duty/{tender_id}", get(ambience_duty))
@@ -5372,5 +5503,123 @@ mod probe_writes_tests {
         // As before: the adoption ran only inside the ambience bank -- a
         // declared takeover with no anchor or no standing ambience did nothing.
         assert!(ProbeWrites::for_round(&round(Some(true))).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    fn row(t: f64, trial: i64) -> StreamRow {
+        StreamRow {
+            group_id: "g".into(),
+            tender_id: "T".into(),
+            trial,
+            t,
+            state: "hold".into(),
+            dials: [("param_0".to_string(), 50.0)].into_iter().collect(),
+            readings: [("objective_0".to_string(), 0.1)].into_iter().collect(),
+            lease_phase: None,
+        }
+    }
+
+    #[test]
+    fn the_timing_line_names_its_phases_and_the_total() {
+        let mut t = Timing::default();
+        t.mark("cut");
+        t.mark("connect");
+        t.mark("answer");
+        let line = t.line();
+        for phase in ["cut=", " connect=", " answer=", " total="] {
+            assert!(line.contains(phase), "{line}");
+        }
+        let ms: Vec<u128> = t.marks.iter().map(|m| m.1).collect();
+        assert!(ms.windows(2).all(|w| w[0] <= w[1]), "monotone: {ms:?}");
+        assert!(
+            ms.iter().all(|m| *m < 1_000),
+            "three marks take no time: {ms:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_posted_row_lands_in_a_bounded_buffer_and_the_view_reports_health() {
+        let state = Arc::new(AppState::new(TrialReader::from_env()));
+        for i in 0..3_000 {
+            let res = post_stream(State(state.clone()), Json(row(i as f64 * 0.375, i))).await;
+            assert!(res.unwrap().0["ok"].as_bool().unwrap());
+        }
+        let view = get_stream(
+            State(state.clone()),
+            Path("T".into()),
+            Query(StreamViewParams {
+                group: Some("g".into()),
+                last: Some(3),
+            }),
+        )
+        .await;
+        assert_eq!(view["count"].as_u64(), Some(STREAM_MAX_ROWS as u64));
+        assert_eq!(view["last"].as_array().unwrap().len(), 3);
+        let gap = view["max_gap_s"].as_f64().unwrap();
+        assert!((gap - 0.375).abs() < 1e-6, "max gap {gap}");
+        let first_t = view["first_t"].as_f64().unwrap();
+        let last_t = view["last_t"].as_f64().unwrap();
+        assert!(
+            last_t - first_t <= STREAM_MAX_AGE_SECS,
+            "age span {}",
+            last_t - first_t
+        );
+
+        // a late row is a gap, not a rewind
+        let before = view["count"].as_u64().unwrap();
+        let view = get_stream(
+            State(state.clone()),
+            Path("T".into()),
+            Query(StreamViewParams {
+                group: Some("g".into()),
+                last: None,
+            }),
+        )
+        .await;
+        let _ = post_stream(State(state.clone()), Json(row(1.0, -1))).await;
+        let after = get_stream(
+            State(state),
+            Path("T".into()),
+            Query(StreamViewParams {
+                group: Some("g".into()),
+                last: None,
+            }),
+        )
+        .await;
+        assert_eq!(after["count"].as_u64(), Some(before));
+        assert_eq!(
+            after["last_t"].as_f64(),
+            view["last_t"].as_f64(),
+            "a late row never becomes the newest"
+        );
+        assert_eq!(view["tender"].as_str(), Some("T"));
+    }
+
+    #[tokio::test]
+    async fn a_row_without_identity_is_refused_and_an_unknown_tender_is_empty() {
+        let state = Arc::new(AppState::new(TrialReader::from_env()));
+        let bad = post_stream(
+            State(state.clone()),
+            Json(StreamRow {
+                t: f64::NAN,
+                ..row(0.0, 0)
+            }),
+        )
+        .await;
+        assert!(bad.is_err());
+        let view = get_stream(
+            State(state),
+            Path("nobody".into()),
+            Query(StreamViewParams {
+                group: None,
+                last: None,
+            }),
+        )
+        .await;
+        assert_eq!(view["count"].as_u64(), Some(0));
     }
 }

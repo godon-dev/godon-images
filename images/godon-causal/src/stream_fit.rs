@@ -23,15 +23,20 @@
 //! holds: a CUSUM on the RAW stream cannot tell its own dial from a neighbour's push from
 //! the world. It runs here on the leftover of a fit that already used every dial's
 //! trajectory — fit first, detector second.
-#![allow(dead_code)] // chain 0 is the proof; chains 1–2 wire the module and drop this
+#![allow(dead_code)] // chain 1 wires the buffer; chain 2 the fit and the alarm — drop this then
 #![allow(clippy::needless_range_loop)]
 
 use std::collections::VecDeque;
 
 // ─── The stream ────────────────────────────────────────────────────────────────
 
+/// A row of the stream carries its own time — the tender's clock, seconds since the epoch.
+pub trait Timed {
+    fn t(&self) -> f64;
+}
+
 /// One published reading of one tender at one trial: when (the tender's own clock), its
-/// dial as applied (read back, not intended), and what it read.
+/// dial as applied (read back, not intended), and what it read — the proof's one-dial form.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sample {
     pub t: f64,
@@ -39,19 +44,59 @@ pub struct Sample {
     pub reading: f64,
 }
 
+impl Timed for Sample {
+    fn t(&self) -> f64 {
+        self.t
+    }
+}
+
+/// What a tender publishes per trial over `POST /stream`: the reading's time — the
+/// tender's clock at the trial's end, seconds since the epoch (the convention the fit's
+/// step-hold alignment relies on) — its dials as applied (read back where the
+/// effectuation reports it), its readings, the coordinator state and the lease phase it
+/// was in. The fit's columns come from the dials, its rows from the readings.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StreamRow {
+    pub group_id: String,
+    pub tender_id: String,
+    pub trial: i64,
+    pub t: f64,
+    pub state: String,
+    #[serde(default)]
+    pub dials: std::collections::BTreeMap<String, f64>,
+    #[serde(default)]
+    pub readings: std::collections::BTreeMap<String, f64>,
+    #[serde(default)]
+    pub lease_phase: Option<String>,
+}
+
+impl Timed for StreamRow {
+    fn t(&self) -> f64 {
+        self.t
+    }
+}
+
+/// The stream's bound per tender until chain 2 derives the fit's window and re-derives
+/// these from it: 2,400 rows = twenty minutes at the bench's ~2 trials a second; 1,200 s
+/// of age. The cold start's visible, documented numbers (the order's §4).
+pub const STREAM_MAX_ROWS: usize = 2_400;
+pub const STREAM_MAX_AGE_SECS: f64 = 1_200.0;
+
 /// A bounded in-memory buffer per tender — the stream. Bounded by count and by age: the
 /// oldest row leaves when either bound is exceeded. Rows arrive in time order; a row
-/// older than the newest is dropped (a late row is a gap, not a rewind). Nothing here
+/// older than the newest is dropped (a late row is a gap, not a rewind); the age bound
+/// is applied on push, so a quiet tender's rows age in place until its next row or until
+/// the owner evicts the buffer — the health view's `last_t` is that signal. Nothing here
 /// touches a database; the logs stay the record.
 #[derive(Debug, Clone)]
-pub struct TenderBuffer {
+pub struct TenderBuffer<T: Timed + Clone> {
     pub tender: String,
-    rows: VecDeque<Sample>,
+    rows: VecDeque<T>,
     pub max_rows: usize,
     pub max_age: f64,
 }
 
-impl TenderBuffer {
+impl<T: Timed + Clone> TenderBuffer<T> {
     pub fn new(tender: impl Into<String>, max_rows: usize, max_age: f64) -> Self {
         Self {
             tender: tender.into(),
@@ -69,16 +114,16 @@ impl TenderBuffer {
         self.rows.is_empty()
     }
 
-    pub fn push(&mut self, s: Sample) {
+    pub fn push(&mut self, s: T) {
         if let Some(last) = self.rows.back() {
-            if s.t < last.t {
+            if s.t() < last.t() {
                 return;
             }
         }
+        let cutoff = s.t() - self.max_age;
         self.rows.push_back(s);
-        let cutoff = s.t - self.max_age;
         while let Some(front) = self.rows.front() {
-            if front.t < cutoff || self.rows.len() > self.max_rows {
+            if front.t() < cutoff || self.rows.len() > self.max_rows {
                 self.rows.pop_front();
             } else {
                 break;
@@ -87,12 +132,38 @@ impl TenderBuffer {
     }
 
     /// The rows inside [t0, t1), oldest first.
-    pub fn window(&self, t0: f64, t1: f64) -> Vec<Sample> {
+    pub fn window(&self, t0: f64, t1: f64) -> Vec<T> {
         self.rows
             .iter()
-            .filter(|s| s.t >= t0 && s.t < t1)
-            .copied()
+            .filter(|s| s.t() >= t0 && s.t() < t1)
+            .cloned()
             .collect()
+    }
+
+    pub fn first(&self) -> Option<&T> {
+        self.rows.front()
+    }
+
+    pub fn last(&self) -> Option<&T> {
+        self.rows.back()
+    }
+
+    /// The newest `n` rows, oldest first — the health view, without cloning the rest.
+    pub fn tail(&self, n: usize) -> Vec<&T> {
+        let start = self.rows.len().saturating_sub(n);
+        self.rows.iter().skip(start).collect()
+    }
+
+    /// The largest gap between consecutive rows, in seconds — the stream's health number
+    /// (a listener asleep shows as a gap).
+    pub fn largest_gap(&self) -> Option<f64> {
+        self.rows
+            .iter()
+            .zip(self.rows.iter().skip(1))
+            .map(|(a, b)| b.t() - a.t())
+            .fold(None, |acc: Option<f64>, g| {
+                Some(acc.map_or(g, |m| m.max(g)))
+            })
     }
 }
 
@@ -973,6 +1044,11 @@ mod tests {
             reading: 0.0,
         });
         assert_eq!(buf.len(), before, "a late row is dropped, not inserted");
+        assert_eq!(
+            buf.last().unwrap().t,
+            newest,
+            "and never becomes the newest"
+        );
 
         let mut by_age = TenderBuffer::new("b", 100_000, 600.0);
         for i in 0..3_000 {
