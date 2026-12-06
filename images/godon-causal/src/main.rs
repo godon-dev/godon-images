@@ -3,10 +3,10 @@ mod ambiences;
 mod artifact;
 mod characterizer;
 mod connectome_store;
-mod live_fit;
 mod curve_store;
 mod detector;
 mod graph;
+mod live_fit;
 mod otel;
 mod planner;
 mod positions;
@@ -56,8 +56,9 @@ struct AppState {
     anchors: RwLock<HashMap<(String, String), (f64, f64)>>,
     /// The stream (keeping chain 1): every tender's published rows, per (group, tender),
     /// bounded in memory — the live window the fit runs on (chain 2). Nothing here
-    /// touches a database; the capture snapshots and the logs stay the record.
-    stream: RwLock<HashMap<(String, String), TenderBuffer<StreamRow>>>,
+    /// touches a database; the capture snapshots and the logs stay the record. Kept in
+    /// name order (`live_fit::Buffers`): the fit's columns follow it.
+    stream: RwLock<live_fit::Buffers>,
     /// The local ground (rung 5): ambience entries per (group, tender,
     /// param, channel, baseline) — the own-effects measured where the
     /// tender lives. Write-through on bank, boot-restored, curves
@@ -296,7 +297,7 @@ impl AppState {
             curves: RwLock::new(probe_curves::CurveRegistry::new()),
             ambiences: ambiences::AmbienceRegistry::new(),
             anchors: RwLock::new(HashMap::new()),
-            stream: RwLock::new(HashMap::new()),
+            stream: RwLock::new(live_fit::Buffers::new()),
             wander: RwLock::new(HashMap::new()),
             tables_ensured: std::sync::atomic::AtomicBool::new(false),
             walker_state: tokio::sync::OnceCell::new(),
@@ -482,6 +483,58 @@ async fn get_stream(
             }))
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+struct FitViewParams {
+    group: Option<String>,
+    /// One reading key; every key when absent.
+    reading: Option<String>,
+    /// X and Y (§4 of the keeping order): the ruled values until the stream rows
+    /// carry them — a query value is a what-if, reported as the parameters it gives.
+    notice_within_secs: Option<f64>,
+    false_alarms_per_hour: Option<f64>,
+    /// The move that matters, in σ units; [`live_fit::K_DEFAULT`] when absent.
+    k: Option<f64>,
+}
+
+/// The un-mixing on the live stream (keeping chain 2, the fit): one listener's
+/// readings against every dial in its group over the last window — the gains with
+/// their bars, the residual's scatter short and long, the parameters in force derived
+/// from the wants. Read-only on the buffers; nothing here moves a dial.
+async fn get_fit(
+    State(state): State<Arc<AppState>>,
+    Path(tender_id): Path<String>,
+    Query(params): Query<FitViewParams>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let mut wants = live_fit::Wants::default();
+    if let Some(x) = params.notice_within_secs {
+        wants.notice_within_secs = x;
+    }
+    if let Some(y) = params.false_alarms_per_hour {
+        wants.false_alarms_per_hour = y;
+    }
+    let k = params.k.unwrap_or(live_fit::K_DEFAULT);
+    if wants.notice_within_secs <= 0.0 || wants.false_alarms_per_hour <= 0.0 || k <= 0.0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "notice_within_secs, false_alarms_per_hour and k must be positive"
+            })),
+        ));
+    }
+    let group = params
+        .group
+        .unwrap_or_else(|| connectome_store::DEFAULT_GROUP.to_string());
+    let stream = state.stream.read().await;
+    Ok(Json(live_fit::view(
+        &stream,
+        &group,
+        &tender_id,
+        params.reading.as_deref(),
+        &wants,
+        k,
+    )))
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
@@ -3666,6 +3719,48 @@ async fn probe_result(
         ));
     }
 
+    // The speaker-column consistency (keeping chain 2, the fit): the speaker's fitted
+    // gain into each receiver, read at the dial's own applied values in the round's two
+    // windows, against the round's shift — one line per receiver and channel. Read-only
+    // on the stream; the round's answer never depends on it.
+    {
+        let stream = state.stream.read().await;
+        let wants = live_fit::Wants::default();
+        for (recv, rr) in &per_receiver {
+            for (ch, c) in &rr.channels {
+                if let Some(c) = live_fit::consistency(
+                    &stream,
+                    &req.group_id,
+                    &req.sender_id,
+                    &req.probe_param,
+                    recv,
+                    ch,
+                    push_start,
+                    cut,
+                    pause_end,
+                    c.shift,
+                    c.shift_bar,
+                    &wants,
+                    live_fit::K_DEFAULT,
+                ) {
+                    info!(
+                        "FIT CONSISTENCY: {recv} <- {} {}: gain {:.5} ± {:.5} | shift {:.4} ± {:.4} | dial {:.2} -> {:.2}, implied {:.4} | {}",
+                        req.sender_id,
+                        req.probe_param,
+                        c.gain,
+                        c.bar,
+                        c.shift,
+                        c.shift_bar,
+                        c.dial_push,
+                        c.dial_pause,
+                        c.implied,
+                        if c.agree { "agree" } else { "DISAGREE" }
+                    );
+                }
+            }
+        }
+    }
+
     // Primary receiver: largest |shift| across all receivers and channels.
     // Top-level fields describe it — with one receiver this is exactly the
     // previous (2-systemtender) behavior.
@@ -4584,6 +4679,7 @@ async fn main() {
         .route("/curves", get(get_curves))
         .route("/stream", post(post_stream))
         .route("/stream/{tender}", get(get_stream))
+        .route("/fit/{tender}", get(get_fit))
         .route("/positions", get(positions_view_handler))
         .route("/walk-view/{sender_id}", get(walk_view))
         .route("/ambience-duty/{tender_id}", get(ambience_duty))

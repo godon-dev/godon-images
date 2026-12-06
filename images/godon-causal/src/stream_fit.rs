@@ -154,6 +154,12 @@ impl<T: Timed + Clone> TenderBuffer<T> {
         self.rows.iter().skip(start).collect()
     }
 
+    /// Every row, oldest first, by reference — a resampler's source (the live
+    /// fit reads whole buffers without copying them).
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.rows.iter()
+    }
+
     /// The largest gap between consecutive rows, in seconds — the stream's health number
     /// (a listener asleep shows as a gap).
     pub fn largest_gap(&self) -> Option<f64> {
