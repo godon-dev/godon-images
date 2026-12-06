@@ -3,6 +3,7 @@ mod ambiences;
 mod artifact;
 mod characterizer;
 mod connectome_store;
+mod live_fit;
 mod curve_store;
 mod detector;
 mod graph;
