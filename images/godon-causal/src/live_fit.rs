@@ -101,9 +101,59 @@ impl FitParams {
         columns: usize,
         relationships: usize,
     ) -> FitParams {
-        todo!("chain 2, commit 2")
+        let rho1 = if rho1.is_finite() {
+            rho1.clamp(-0.5, 0.9)
+        } else {
+            0.0
+        };
+        // the AR(1) factor: an autocorrelated residual carries (1 − ρ)/(1 + ρ) of its
+        // samples' information
+        let rate = if rate_per_sec.is_finite() && rate_per_sec > 0.0 {
+            rate_per_sec
+        } else {
+            0.0
+        };
+        let rate_eff = rate * (1.0 - rho1) / (1.0 + rho1);
+        // one side's budget: the system's false alarms per hour, shared over the
+        // relationships, in samples — no rate or no budget, and nothing can alarm
+        let arl0_side = if wants.false_alarms_per_hour > 0.0 && relationships > 0 && rate_eff > 0.0
+        {
+            2.0 * (relationships as f64 / wants.false_alarms_per_hour) * 3600.0 * rate_eff
+        } else {
+            f64::INFINITY
+        };
+        let h = if k > 0.0 && arl0_side.is_finite() {
+            stream_fit::h_for_arl0(k, arl0_side)
+        } else {
+            f64::INFINITY
+        };
+        let delay_samples_2sigma = if k > 0.0 {
+            stream_fit::delay_samples(k, h, 2.0)
+        } else {
+            None
+        };
+        let delay_secs_2sigma = delay_samples_2sigma.map(|d| d / rate_eff);
+        let meets_notice = delay_secs_2sigma.map(|s| s <= wants.notice_within_secs);
+        // the fit's need in seconds against the ceiling the wants allow
+        let need_secs = if rate_eff > 0.0 {
+            (wants.min_samples_per_column * columns) as f64 / rate_eff
+        } else {
+            f64::INFINITY
+        };
+        FitParams {
+            window_secs: wants.max_window_secs,
+            k,
+            h,
+            rate,
+            rate_eff,
+            rho1,
+            relationships,
+            delay_samples_2sigma,
+            delay_secs_2sigma,
+            meets_notice,
+            window_capped: need_secs > wants.max_window_secs,
+        }
     }
-
 }
 
 /// One fitted relationship: a dial's share of a listener's reading, with its bar.
@@ -160,8 +210,45 @@ pub struct GroupFit {
 /// never from the future). Rows without the dial are skipped; a dial the rows do not
 /// carry is an empty column.
 pub fn column_values(rows: &[StreamRow], param: &str, at: &[f64]) -> Vec<f64> {
-        todo!("chain 2, commit 2")
+    column_values_from(rows.iter(), param, at)
+}
+
+/// [`column_values`] over any row source — the live fit passes a buffer's rows by
+/// reference, so nothing is copied to build a column.
+pub fn column_values_from<'a>(
+    rows: impl Iterator<Item = &'a StreamRow>,
+    param: &str,
+    at: &[f64],
+) -> Vec<f64> {
+    let mut dial_t = Vec::new();
+    let mut dial_v = Vec::new();
+    for r in rows {
+        // the buffer keeps its rows in time order (push refuses an older row), as
+        // the step-hold resampler requires
+        if let Some(v) = r.dials.get(param) {
+            if v.is_finite() {
+                dial_t.push(r.t);
+                dial_v.push(*v);
+            }
+        }
     }
+    if dial_t.is_empty() {
+        return Vec::new();
+    }
+    stream_fit::resample_hold(&dial_t, &dial_v, at, dial_v[0])
+}
+
+/// k until a wish's band or the murmur's ripple derives it: the CUSUM's reference —
+/// half of a 2σ move (the ruled X and Y were derived with k = 1, 2026-12-06).
+pub const K_DEFAULT: f64 = 1.0;
+
+/// One (tender, dial) column of the group, resampled on the listener's clock.
+struct Column {
+    tender: String,
+    param: String,
+    values: Vec<f64>,
+    moved: bool,
+}
 
 /// Fit one listener against its group over the window: every reading key it publishes,
 /// every (tender, dial) column in the group that moved over the window. `None` when
@@ -173,8 +260,204 @@ pub fn fit_group(
     wants: &Wants,
     k: f64,
 ) -> Option<GroupFit> {
-        todo!("chain 2, commit 2")
+    let buf = stream.get(&(group.to_string(), listener.to_string()))?;
+    let now = buf.last()?.t;
+    let w = wants.max_window_secs;
+    // the window on the listener's clock, through its last row
+    let rows = buf.window(now - w, f64::INFINITY);
+    if rows.is_empty() {
+        return None;
     }
+    let at: Vec<f64> = rows.iter().map(|r| r.t).collect();
+
+    // every (tender, dial) column in the group, in name order: the dial's value at
+    // each of the listener's timestamps, step-held from the tender's own rows — a
+    // forward-fill from the past, never from the future
+    let mut columns: Vec<Column> = Vec::new();
+    // per tender: its reading keys inside the window, and its own moving dials — the
+    // false-alarm budget is shared over every (listener, non-own dial) pair
+    let mut listeners_in_group: Vec<(usize, usize)> = Vec::new();
+    for ((g, tender), tbuf) in stream.iter() {
+        if g != group || tbuf.is_empty() {
+            continue;
+        }
+        let mut params: Vec<&String> = Vec::new();
+        let mut keys: Vec<&String> = Vec::new();
+        for r in tbuf.iter() {
+            if r.t < now - w {
+                continue;
+            }
+            for p in r.dials.keys() {
+                if !params.contains(&p) {
+                    params.push(p);
+                }
+            }
+            for c in r.readings.keys() {
+                if !keys.contains(&c) {
+                    keys.push(c);
+                }
+            }
+        }
+        params.sort();
+        let mut own_moving = 0usize;
+        for p in params {
+            let values = column_values_from(tbuf.iter(), p, &at);
+            let (lo, hi) = values
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                    (lo.min(*v), hi.max(*v))
+                });
+            let moved = hi > lo;
+            if moved && tender == listener {
+                own_moving += 1;
+            }
+            columns.push(Column {
+                tender: tender.clone(),
+                param: p.clone(),
+                values,
+                moved,
+            });
+        }
+        listeners_in_group.push((keys.len(), own_moving));
+    }
+    let moving_total = columns.iter().filter(|c| c.moved).count();
+    let relationships: usize = listeners_in_group
+        .iter()
+        .map(|(keys, own)| keys * (moving_total - own))
+        .sum();
+
+    // the listener's reading keys over the window, in name order
+    let mut keys: Vec<&String> = Vec::new();
+    for r in &rows {
+        for c in r.readings.keys() {
+            if !keys.contains(&c) {
+                keys.push(c);
+            }
+        }
+    }
+    keys.sort();
+
+    let mut fits = Vec::new();
+    for key in keys {
+        let (x, y): (Vec<Vec<f64>>, Vec<f64>) = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                let v = r.readings.get(key)?;
+                v.is_finite().then(|| (design_row(&columns, i), *v))
+            })
+            .unzip();
+        let n = y.len();
+        let p = moving_total + 1;
+        let f = match stream_fit::fit(&x, &y) {
+            Err(e) => ListenerFit {
+                listener: listener.to_string(),
+                reading: key.clone(),
+                window: (now - w, now),
+                n,
+                p,
+                rest: f64::NAN,
+                relationships: Vec::new(),
+                sigma_short: f64::NAN,
+                sigma_long: f64::NAN,
+                rho1: f64::NAN,
+                rms: f64::NAN,
+                error: Some(format!("{e:?}")),
+            },
+            Ok(fit) => {
+                // every column reports, in order: a moving one with its gain and bar,
+                // a still one as not-a-column — gain 0, an infinite bar, never a
+                // silent zero
+                let mut j = 0usize;
+                let relationships: Vec<Relationship> = columns
+                    .iter()
+                    .map(|c| {
+                        let (gain, bar) = if c.moved {
+                            let g = fit.coef[j + 1];
+                            let b = fit.se[j + 1];
+                            j += 1;
+                            (g, b)
+                        } else {
+                            (0.0, f64::INFINITY)
+                        };
+                        Relationship {
+                            dial_tender: c.tender.clone(),
+                            dial_param: c.param.clone(),
+                            gain,
+                            bar,
+                            own: c.tender == listener,
+                        }
+                    })
+                    .collect();
+                let sigma_short = fit.sigma;
+                let rho1 = stream_fit::lag1(&fit.residual).clamp(-0.5, 0.9);
+                // the long trailing window: the whole buffer, explained by the gains
+                // just fitted — the regime's scatter, floored at the short window's
+                let (long_at, long_y): (Vec<f64>, Vec<f64>) = buf
+                    .iter()
+                    .filter_map(|r| r.readings.get(key).map(|v| (r.t, *v)))
+                    .filter(|(_, v)| v.is_finite())
+                    .unzip();
+                let long_cols: Vec<Vec<f64>> = moving(&columns)
+                    .map(|c| column_values_from(buf.iter(), &c.param, &long_at))
+                    .collect();
+                let residual_long: Vec<f64> = (0..long_y.len())
+                    .map(|i| {
+                        long_y[i]
+                            - (fit.coef[0]
+                                + long_cols
+                                    .iter()
+                                    .zip(fit.coef.iter().skip(1))
+                                    .map(|(col, g)| g * col[i])
+                                    .sum::<f64>())
+                    })
+                    .collect();
+                let sigma_long = if residual_long.len() > 1 {
+                    stream_fit::robust_scatter(&residual_long).max(sigma_short)
+                } else {
+                    sigma_short
+                };
+                ListenerFit {
+                    listener: listener.to_string(),
+                    reading: key.clone(),
+                    window: (now - w, now),
+                    n,
+                    p,
+                    rest: fit.coef[0],
+                    relationships,
+                    sigma_short,
+                    sigma_long,
+                    rho1,
+                    rms: fit.rms,
+                    error: None,
+                }
+            }
+        };
+        fits.push(f);
+    }
+
+    let first = fits.iter().find(|f| f.error.is_none()).or(fits.first());
+    let n0 = first.map_or(0, |f| f.n);
+    let rho = first.map_or(0.0, |f| if f.rho1.is_finite() { f.rho1 } else { 0.0 });
+    let rate = if w > 0.0 { n0 as f64 / w } else { 0.0 };
+    let params = FitParams::derive(wants, k, rate, rho, moving_total + 1, relationships);
+    Some(GroupFit {
+        listener: listener.to_string(),
+        params: Some(params),
+        fits,
+    })
+}
+
+/// Row `i` of the fit's design matrix: the moving columns' values at the listener's
+/// i-th timestamp.
+fn design_row(columns: &[Column], i: usize) -> Vec<f64> {
+    moving(columns).map(|c| c.values[i]).collect()
+}
+
+/// The columns that moved over the window — the fit's columns, in name order.
+fn moving(columns: &[Column]) -> impl Iterator<Item = &Column> {
+    columns.iter().filter(|c| c.moved)
+}
 
 /// The view `GET /fit/{tender}` returns; `reading` picks one reading key when given.
 pub fn view(
@@ -185,8 +468,30 @@ pub fn view(
     wants: &Wants,
     k: f64,
 ) -> serde_json::Value {
-        todo!("chain 2, commit 2")
-    }
+    use serde_json::json;
+    let Some(gf) = fit_group(stream, group, listener, wants, k) else {
+        return json!({
+            "tender": listener,
+            "group": group,
+            "count": 0,
+            "params": null,
+            "fits": [],
+        });
+    };
+    let fits: Vec<&ListenerFit> = gf
+        .fits
+        .iter()
+        .filter(|f| reading.is_none_or(|r| r == f.reading))
+        .collect();
+    let count: usize = fits.iter().map(|f| f.relationships.len()).sum();
+    json!({
+        "tender": listener,
+        "group": group,
+        "count": count,
+        "params": gf.params,
+        "fits": fits,
+    })
+}
 
 /// The speaker-column consistency of one round, for one receiver and channel.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -229,8 +534,59 @@ pub fn consistency(
     wants: &Wants,
     k: f64,
 ) -> Option<Consistency> {
-        todo!("chain 2, commit 2")
+    let sbuf = stream.get(&(group.to_string(), sender.to_string()))?;
+    // the speaker's dial as applied, mean over each window, from its own rows
+    let (mut n_push, mut sum_push, mut n_pause, mut sum_pause) = (0usize, 0.0, 0usize, 0.0);
+    for r in sbuf.iter() {
+        let Some(v) = r.dials.get(param) else {
+            continue;
+        };
+        if !v.is_finite() {
+            continue;
+        }
+        if r.t >= push_start && r.t < cut {
+            n_push += 1;
+            sum_push += *v;
+        } else if r.t >= cut && r.t < pause_end {
+            n_pause += 1;
+            sum_pause += *v;
+        }
     }
+    if n_push == 0 || n_pause == 0 {
+        return None;
+    }
+    let dial_push = sum_push / n_push as f64;
+    let dial_pause = sum_pause / n_pause as f64;
+    let gf = fit_group(stream, group, listener, wants, k)?;
+    let f = gf.fits.iter().find(|f| f.reading == channel)?;
+    if f.error.is_some() {
+        return None;
+    }
+    let r = f
+        .relationships
+        .iter()
+        .find(|r| r.dial_tender == sender && r.dial_param == param)?;
+    // a dial that did not move over the fit's window has no gain to hold a round against
+    if !r.gain.is_finite() || !r.bar.is_finite() {
+        return None;
+    }
+    let implied = r.gain * (dial_push - dial_pause);
+    let agree = (shift - implied).abs() <= shift_bar + r.bar * (dial_push - dial_pause).abs();
+    Some(Consistency {
+        listener: listener.to_string(),
+        channel: channel.to_string(),
+        dial_tender: sender.to_string(),
+        dial_param: param.to_string(),
+        gain: r.gain,
+        bar: r.bar,
+        shift,
+        shift_bar,
+        dial_push,
+        dial_pause,
+        implied,
+        agree,
+    })
+}
 
 #[cfg(test)]
 mod tests {
