@@ -206,17 +206,12 @@ pub struct GroupFit {
 }
 
 /// The dial's value at each of `at` — step-hold from the tender's own rows, and before
-/// its first row the earliest value the buffer holds (a forward-fill from the past,
+/// its first row the earliest value the source holds (a forward-fill from the past,
 /// never from the future). Rows without the dial are skipped; a dial the rows do not
-/// carry is an empty column.
-pub fn column_values(rows: &[StreamRow], param: &str, at: &[f64]) -> Vec<f64> {
-    column_values_from(rows.iter(), param, at)
-}
-
-/// [`column_values`] over any row source — the live fit passes a buffer's rows by
-/// reference, so nothing is copied to build a column.
-pub fn column_values_from<'a>(
-    rows: impl Iterator<Item = &'a StreamRow>,
+/// carry is an empty column. The source is anything that yields rows by reference —
+/// a buffer's `iter()` live, a slice in the tests.
+pub fn column_values<'a>(
+    rows: impl IntoIterator<Item = &'a StreamRow>,
     param: &str,
     at: &[f64],
 ) -> Vec<f64> {
@@ -299,16 +294,18 @@ pub fn fit_group(
             }
         }
         params.sort();
+        // every tender hears every dial but its own: the budget is shared over the
+        // group's (listener, non-own dial) pairs, so count this tender's own moving dials
         let mut own_moving = 0usize;
         for p in params {
-            let values = column_values_from(tbuf.iter(), p, &at);
+            let values = column_values(tbuf.iter(), p, &at);
             let (lo, hi) = values
                 .iter()
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
                     (lo.min(*v), hi.max(*v))
                 });
             let moved = hi > lo;
-            if moved && tender == listener {
+            if moved {
                 own_moving += 1;
             }
             columns.push(Column {
@@ -392,26 +389,38 @@ pub fn fit_group(
                 let sigma_short = fit.sigma;
                 let rho1 = stream_fit::lag1(&fit.residual).clamp(-0.5, 0.9);
                 // the long trailing window: the whole buffer, explained by the gains
-                // just fitted — the regime's scatter, floored at the short window's
+                // just fitted — the regime's scatter, floored at the short window's.
+                // Every column from its OWN tender's rows, as in the short window.
                 let (long_at, long_y): (Vec<f64>, Vec<f64>) = buf
                     .iter()
                     .filter_map(|r| r.readings.get(key).map(|v| (r.t, *v)))
                     .filter(|(_, v)| v.is_finite())
                     .unzip();
                 let long_cols: Vec<Vec<f64>> = moving(&columns)
-                    .map(|c| column_values_from(buf.iter(), &c.param, &long_at))
-                    .collect();
-                let residual_long: Vec<f64> = (0..long_y.len())
-                    .map(|i| {
-                        long_y[i]
-                            - (fit.coef[0]
-                                + long_cols
-                                    .iter()
-                                    .zip(fit.coef.iter().skip(1))
-                                    .map(|(col, g)| g * col[i])
-                                    .sum::<f64>())
+                    .map(|c| {
+                        stream
+                            .get(&(group.to_string(), c.tender.clone()))
+                            .map_or(Vec::new(), |tbuf| {
+                                column_values(tbuf.iter(), &c.param, &long_at)
+                            })
                     })
                     .collect();
+                let aligned = long_cols.iter().all(|col| col.len() == long_at.len());
+                let residual_long: Vec<f64> = if aligned {
+                    (0..long_y.len())
+                        .map(|i| {
+                            long_y[i]
+                                - (fit.coef[0]
+                                    + long_cols
+                                        .iter()
+                                        .zip(fit.coef.iter().skip(1))
+                                        .map(|(col, g)| g * col[i])
+                                        .sum::<f64>())
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let sigma_long = if residual_long.len() > 1 {
                     stream_fit::robust_scatter(&residual_long).max(sigma_short)
                 } else {
@@ -519,6 +528,7 @@ pub struct Consistency {
 /// speaker's own applied dial in the round's two windows, against the round's shift.
 /// `None` when the stream cannot answer — the speaker or the listener has no rows, or the
 /// fit could not run; the round's answer never depends on it.
+#[allow(clippy::too_many_arguments)] // the round's own facts, named — as probe_result holds them
 pub fn consistency(
     stream: &Buffers,
     group: &str,
@@ -678,12 +688,12 @@ mod tests {
         let mut rng = Rng(0x5eed_1234_5678_9abc);
         let mut events: Vec<(f64, usize, usize)> = Vec::new();
         let mut noise: Vec<Vec<f64>> = (0..N).map(|_| Vec::new()).collect();
-        for i in 0..N {
+        for (i, noise_i) in noise.iter_mut().enumerate() {
             let mut t = 60.0 + 10.0 * i as f64;
             let mut k = 0;
             while t < until {
                 events.push((t, i, k));
-                noise[i].push(rng.gauss() * NOISE);
+                noise_i.push(rng.gauss() * NOISE);
                 t += rng.uniform(0.15, 0.6);
                 k += 1;
             }
