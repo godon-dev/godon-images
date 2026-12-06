@@ -874,8 +874,8 @@ mod tests {
         assert!(f.rho1.abs() < 0.2, "white under no change: {}", f.rho1);
 
         // the bars' formulas against the chain-0 module: the same rows, resampled by
-        // hand, give the same gains and bars (the window read through the last row,
-        // as the module reads it)
+        // hand, give the same gains and bars (the window — and every source — read
+        // through the last row, as the module reads them)
         let listener_rows: Vec<StreamRow> = stream
             .get(&("g".to_string(), tender(N - 1)))
             .unwrap()
@@ -886,7 +886,7 @@ mod tests {
             let src: Vec<StreamRow> = stream
                 .get(&("g".to_string(), tender(j)))
                 .unwrap()
-                .window(now - 120.0, now);
+                .window(now - 120.0, f64::INFINITY);
             for (i, v) in column_values(&src, "param_0", &at).into_iter().enumerate() {
                 rows[i].push(v);
             }
