@@ -548,7 +548,8 @@ async fn get_fit(
     // The alarm (keeping chain 2): this view reads the latch — the walk view, polled
     // by every tender at every idle trial, is the door that latches and speaks, under
     // the ruled wants; a read with ad-hoc wants never rewrites a held episode.
-    let hold = live_fit::hold_secs(&wants);
+    // the hold the latch was filled under — the ruled wants, whatever this read asks
+    let hold = live_fit::hold_secs(&live_fit::Wants::default());
     let now = wall_now();
     let active = state
         .alarms
@@ -5885,6 +5886,12 @@ mod alarm_tests {
         // the fit view never latches: its own findings leave the latch exactly as
         // the walk view left it — and a read with ad-hoc wants rewrites nothing held
         let before = state.alarms.read().await.len();
+        let held_before =
+            state
+                .alarms
+                .read()
+                .await
+                .active_for_listener("g", &tender(N - 1), wall_now(), 90.0);
         let again = get_fit(State(state.clone()), Path(tender(N - 1)), fit_query("g"))
             .await
             .unwrap()
@@ -5909,10 +5916,10 @@ mod alarm_tests {
                 .await
                 .active_for_listener("g", &tender(N - 1), wall_now(), 90.0);
         assert_eq!(held.len(), 1);
+        assert_eq!(held[0].at, v["alarms"][0]["at"].as_f64().unwrap());
         assert_eq!(
-            held[0].at,
-            v["alarms"][0]["at"].as_f64().unwrap(),
-            "the held episode keeps the numbers the walk view latched"
+            held[0], held_before[0],
+            "the held episode keeps every number the walk view latched"
         );
 
         // a listener nobody alarmed: the state is there, the latch is empty for it

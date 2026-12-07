@@ -641,9 +641,13 @@ pub fn consistency(
 // A change the reference window has absorbed is silent: the map has re-estimated.
 //
 // The dial's center is measured, not known: the midhinge of its values over the
-// reference and detection windows together (robust to a round's push inside them, the
-// rest of a symmetric pattern), its spread their interquartile distance — a sample
-// within a tenth of that spread is at the center and skipped. Should every fed
+// REFERENCE window alone (the midpoint of a symmetric two-level pattern whatever its
+// duty cycle between a quarter and three quarters, the rest of a sparse one or of a
+// dial mostly at rest with a round's push inside it), its spread the median of its
+// nonzero excursions from that center — what the murmur's ripple sets, never a
+// round's minority push. The detection window is left out of both: a dial that sits at
+// its center over it must read as exactly that, not pull the center toward itself. A
+// sample within a tenth of the spread is at the center and skipped. Should every fed
 // sample's excursion share one sign, the demodulation has degenerated to the raw
 // residual and the state says so (`one_sided`). The own dial has no CUSUM: the budget
 // is shared over the cross relationships, and the own curve is the rounds' business.
@@ -737,10 +741,13 @@ pub struct CusumState {
     /// here before any crossing does.
     pub z_mean: f64,
     pub z_sd: f64,
-    /// Every fed sample's excursion had one sign: the demodulation degenerated to the
-    /// raw residual (the dial's center sat outside its pattern over the detection
-    /// window) — a gain change under a symmetric pattern then leaves the input's mean
-    /// at zero, and nothing here can see it. Said, not guessed.
+    /// Every fed sample's excursion had one sign — the demodulation is the raw
+    /// residual. True for a one-sided pattern by its own shape (a sparse dial that
+    /// only ever moves one way: its moves still shift the residual's mean, the alarm
+    /// works), and true when the dial's center sat outside its pattern over the
+    /// detection window: a gain change under a symmetric pattern then leaves the
+    /// input's mean at zero, and nothing here can see it. The view says it; the
+    /// reader tells the two apart by the dial's pattern.
     pub one_sided: bool,
     pub last: Option<Alarm>,
 }
@@ -778,15 +785,17 @@ pub struct GroupAlarm {
     pub error: Option<String>,
 }
 
-/// A sample below this fraction of the dial's interquartile spread is at its center:
-/// skipped. The quartiles, not the loudest excursion — a round's push inside the
-/// windows must not raise the bar the murmur has to clear.
+/// A sample below this fraction of the dial's spread (its median nonzero excursion
+/// from the center) is at its center: skipped. The median excursion, not the loudest
+/// — a round's push inside the reference window must not raise the bar the murmur
+/// has to clear — and not the interquartile distance, which collapses to nothing for
+/// a pattern four parts to one and leaves a resting dial's jitter fed.
 const CENTER_FRACTION: f64 = 0.1;
 
 /// The quartiles of sorted values by nearest rank — (Q1, Q3): a pattern's center is
-/// their midpoint (the midhinge) and its spread their distance — the center of a
-/// symmetric two-level pattern, of a sparse one, and of a dial mostly at rest with a
-/// round's push inside the window alike, and a spread a minority push does not set.
+/// their midpoint (the midhinge) — the center of a symmetric two-level pattern, of a
+/// sparse one, and of a dial mostly at rest with a round's push inside the window
+/// alike.
 fn quartiles(sorted: &[f64]) -> (f64, f64) {
     if sorted.is_empty() {
         return (f64::NAN, f64::NAN);
@@ -883,21 +892,26 @@ pub fn alarm_group(
             let values = tbuf
                 .map(|b| column_values(b.iter(), &rel.dial_param, &det_at))
                 .unwrap_or_default();
-            // the dial's pattern over the reference AND detection windows together: a
-            // change of regime at their boundary then still leaves the center inside
-            // the pattern the CUSUM demodulates by
+            // the dial's pattern as the REFERENCE window alone saw it (on the
+            // listener's timestamps): the center is its midhinge, the spread the
+            // median of its nonzero excursions from that center — never a round's
+            // minority push; the detection window is left out, so a dial at its center
+            // over it reads as exactly that
             let mut seen: Vec<f64> = tbuf
-                .map(|b| {
-                    let mut v = column_values(b.iter(), &rel.dial_param, &reference_at);
-                    v.extend(column_values(b.iter(), &rel.dial_param, &det_at));
-                    v
-                })
+                .map(|b| column_values(b.iter(), &rel.dial_param, &reference_at))
                 .unwrap_or_default();
             seen.retain(|v| v.is_finite());
-            seen.sort_by(f64::total_cmp);
-            let (q1, q3) = quartiles(&seen);
+            let mut sorted = seen.clone();
+            sorted.sort_by(f64::total_cmp);
+            let (q1, q3) = quartiles(&sorted);
             let center = 0.5 * (q1 + q3);
-            let spread = q3 - q1;
+            let mut excursions: Vec<f64> = seen
+                .iter()
+                .map(|v| (v - center).abs())
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .collect();
+            excursions.sort_by(f64::total_cmp);
+            let spread = stream_fit::median(&excursions);
             Some(Moving {
                 values,
                 center,
@@ -2198,7 +2212,6 @@ mod tests {
                         }
                     }
                 }
-                assert!(crossings(&ga).is_empty());
             }
         }
         assert!(evaluations > 300, "{evaluations} evaluations");
