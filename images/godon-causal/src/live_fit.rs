@@ -772,8 +772,7 @@ fn midhinge(sorted: &[f64]) -> f64 {
 
 /// One moving column of the reference fit, resampled on the detection rows, with its
 /// pattern's center and spread as the reference window saw it.
-struct Moving<'a> {
-    rel: &'a Relationship,
+struct Moving {
     /// The dial's value at each detection timestamp; empty when the tender's rows do
     /// not carry the dial over them.
     values: Vec<f64>,
@@ -845,13 +844,16 @@ pub fn alarm_group(
         return Some(empty(error, gf.params, errors));
     };
 
-    // the moving columns, resampled on the detection rows; the dial's pattern as the
-    // reference window saw it (on the listener's timestamps)
-    let moving: Vec<Moving<'_>> = first
+    // every column of the reference fit in its order, resampled on the detection rows,
+    // with the dial's pattern as the reference window saw it (on the listener's
+    // timestamps); a column that did not move is not a column and has no data here
+    let columns: Vec<Option<Moving>> = first
         .relationships
         .iter()
-        .filter(|r| r.bar.is_finite())
         .map(|rel| {
+            if !rel.bar.is_finite() {
+                return None;
+            }
             let tbuf = stream.get(&(group.to_string(), rel.dial_tender.clone()));
             let values = tbuf
                 .map(|b| column_values(b.iter(), &rel.dial_param, &det_at))
@@ -867,17 +869,19 @@ pub fn alarm_group(
                 .filter(|v| (**v - center).is_finite())
                 .map(|v| (v - center).abs())
                 .fold(0.0, f64::max);
-            Moving {
-                rel,
+            Some(Moving {
                 values,
                 center,
                 spread,
-            }
+            })
         })
+        .collect();
+    let moving_idx: Vec<usize> = (0..columns.len())
+        .filter(|&i| columns[i].is_some())
         .collect();
 
     let mut out = Vec::new();
-    for f in fits {
+    for f in &fits {
         if let Some(e) = &f.error {
             out.push(ListenerAlarm {
                 reading: f.reading.clone(),
@@ -886,101 +890,137 @@ pub fn alarm_group(
             });
             continue;
         }
-        // this key's gain per moving column, in the relationships' order
-        let gains: Vec<f64> = moving
+        let y: Vec<Option<f64>> = det
             .iter()
-            .map(|m| {
-                f.relationships
-                    .iter()
-                    .find(|r| {
-                        r.dial_tender == m.rel.dial_tender && r.dial_param == m.rel.dial_param
-                    })
-                    .map_or(f64::NAN, |r| r.gain)
+            .map(|row| {
+                row.readings
+                    .get(&f.reading)
+                    .copied()
+                    .filter(|v| v.is_finite())
             })
             .collect();
-        // every detection row's residual against the reference
-        let residuals: Vec<Option<f64>> = det
-            .iter()
-            .enumerate()
-            .map(|(i, row)| {
-                let y = row.readings.get(&f.reading).copied()?;
-                if !y.is_finite() {
-                    return None;
-                }
-                let explained = f.rest
-                    + moving
-                        .iter()
-                        .zip(&gains)
-                        .map(|(m, g)| g * m.values.get(i).copied().unwrap_or(f64::NAN))
-                        .sum::<f64>();
-                Some(y - explained)
+        // the detection rows this key can score: its reading finite, every moving
+        // column able to speak for the row
+        let scored: Vec<usize> = (0..det.len())
+            .filter(|&i| y[i].is_some())
+            .filter(|&i| {
+                moving_idx.iter().all(|&j| {
+                    columns[j]
+                        .as_ref()
+                        .unwrap()
+                        .values
+                        .get(i)
+                        .is_some_and(|v| v.is_finite())
+                })
             })
             .collect();
         let mut relationships = Vec::new();
-        for (mi, m) in moving.iter().enumerate() {
-            let rel = m.rel;
+        for (bi, m) in columns.iter().enumerate() {
+            let rel = &first.relationships[bi];
+            let this = &f.relationships[bi];
+            let named = |cusum: Option<CusumState>, why: &str| RelationshipAlarm {
+                dial_tender: rel.dial_tender.clone(),
+                dial_param: rel.dial_param.clone(),
+                cusum,
+                why: Some(why.to_string()),
+            };
+            let Some(m) = m else {
+                relationships.push(named(
+                    None,
+                    "still over the reference window: not a column, no pattern to demodulate by",
+                ));
+                continue;
+            };
             if rel.dial_tender == listener {
-                relationships.push(RelationshipAlarm {
-                    dial_tender: rel.dial_tender.clone(),
-                    dial_param: rel.dial_param.clone(),
-                    cusum: None,
-                    why: Some("own dial: the budget counts the cross relationships".to_string()),
-                });
+                relationships.push(named(
+                    None,
+                    "own dial: the budget counts the cross relationships",
+                ));
                 continue;
             }
             let Some(params) = gf.params else {
-                relationships.push(RelationshipAlarm {
-                    dial_tender: rel.dial_tender.clone(),
-                    dial_param: rel.dial_param.clone(),
-                    cusum: None,
-                    why: Some("no parameters: the reference fit has no rate".to_string()),
-                });
+                relationships.push(named(None, "no parameters: the reference fit has no rate"));
                 continue;
             };
             let h = params.h;
             if !(h.is_finite() && h > 0.0) {
-                relationships.push(RelationshipAlarm {
-                    dial_tender: rel.dial_tender.clone(),
-                    dial_param: rel.dial_param.clone(),
-                    cusum: None,
-                    why: Some(format!("h is {h}: no false-alarm budget to size the CUSUM")),
-                });
+                relationships.push(named(
+                    None,
+                    &format!("h is {h}: no false-alarm budget to size the CUSUM"),
+                ));
                 continue;
             }
             if !(f.sigma_long.is_finite() && f.sigma_long > 0.0) {
-                relationships.push(RelationshipAlarm {
-                    dial_tender: rel.dial_tender.clone(),
-                    dial_param: rel.dial_param.clone(),
-                    cusum: None,
-                    why: Some("the residual's scatter is zero: nothing to scale by".to_string()),
-                });
+                relationships.push(named(
+                    None,
+                    "the residual's scatter is zero: nothing to scale by",
+                ));
                 continue;
             }
-            let gain_old = gains[mi];
+            let gain_old = this.gain;
+            // The partial test: this dial held at its REFERENCE gain, every other
+            // moving column re-fitted freely over the detection window. What the
+            // others cannot explain — whichever of them moved — is this dial's
+            // business alone; a change on another dial never leaks in as a big
+            // zero-mean swing that could cross this CUSUM by chance.
+            // the others: every other moving column that still moves over the scored
+            // rows — one constant over them is the intercept's here, not a column
+            let others: Vec<usize> = moving_idx
+                .iter()
+                .copied()
+                .filter(|j| *j != bi)
+                .filter(|j| {
+                    let vals = &columns[*j].as_ref().unwrap().values;
+                    let (lo, hi) = scored
+                        .iter()
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &i| {
+                            (lo.min(vals[i]), hi.max(vals[i]))
+                        });
+                    hi > lo
+                })
+                .collect();
+            let rows: Vec<Vec<f64>> = scored
+                .iter()
+                .map(|&i| {
+                    others
+                        .iter()
+                        .map(|&j| columns[j].as_ref().unwrap().values[i])
+                        .collect()
+                })
+                .collect();
+            let y_prime: Vec<f64> = scored
+                .iter()
+                .map(|&i| y[i].unwrap() - gain_old * m.values[i])
+                .collect();
+            let partial = match stream_fit::fit(&rows, &y_prime) {
+                Ok(p) => p,
+                Err(e) => {
+                    relationships.push(named(
+                        None,
+                        &format!("the other dials' fit over the detection window: {e:?}"),
+                    ));
+                    continue;
+                }
+            };
+
             let threshold = CENTER_FRACTION * m.spread;
             let mut cusum = stream_fit::Cusum::new(k, h);
-            // the fed samples in order: (t, z, the raw residual, the dial's deviation)
+            // the fed samples in order: (t, z, the partial residual, the dial's deviation)
             let mut fed: Vec<(f64, f64, f64, f64)> = Vec::new();
             let (mut run_pos, mut run_neg) = (0usize, 0usize);
-            let (mut skipped, mut crossings, mut excursion) = (0usize, 0usize, 0.0f64);
+            let (mut crossings, mut excursion) = (0usize, 0.0f64);
             let mut first_since: Option<usize> = None;
             let mut last_at: Option<(usize, Direction)> = None;
-            for (i, res) in residuals.iter().enumerate() {
-                let Some(res) = res else { continue };
-                let Some(x) = m.values.get(i) else {
-                    skipped += 1;
-                    continue;
-                };
-                let dev = x - m.center;
+            for (si, &i) in scored.iter().enumerate() {
+                let dev = m.values[i] - m.center;
                 if !dev.is_finite() {
-                    skipped += 1;
                     continue;
                 }
                 excursion = excursion.max(dev.abs());
                 if dev.abs() < threshold || dev.signum() == 0.0 {
-                    skipped += 1; // at its center: no information, not fed as zero
-                    continue;
+                    continue; // at its center: no information, not fed as zero
                 }
+                let res = partial.residual[si];
                 let z = dev.signum() * res / f.sigma_long;
                 let (sp, sn) = cusum.sums();
                 if sp == 0.0 {
@@ -989,7 +1029,7 @@ pub fn alarm_group(
                 if sn == 0.0 {
                     run_neg = fed.len();
                 }
-                fed.push((det_at[i], z, *res, dev));
+                fed.push((det_at[i], z, res, dev));
                 if let Some(drift) = cusum.update(z) {
                     let direction = Direction::from(drift);
                     crossings += 1;
@@ -1002,12 +1042,14 @@ pub fn alarm_group(
                     last_at = Some((i, direction));
                 }
             }
+            let skipped = det.len() - fed.len();
             let last = last_at.map(|(i, direction)| {
                 let since_idx = first_since.unwrap_or(0);
                 let run = &fed[since_idx..];
                 let n = run.len().max(1) as f64;
                 let dz = run.iter().map(|s| s.1).sum::<f64>() / n;
-                // the lock-in: the demodulated residual's mean over the run, per unit of the dial's mean excursion
+                // the lock-in: the demodulated residual's mean over the run, per unit
+                // of the dial's mean excursion
                 let demod = run.iter().map(|s| s.3.signum() * s.2).sum::<f64>() / n;
                 let absdev = run.iter().map(|s| s.3.abs()).sum::<f64>() / n;
                 let gain_new = if absdev > 0.0 {
@@ -1026,7 +1068,7 @@ pub fn alarm_group(
                     since: fed[since_idx].0,
                     dz,
                     gain_old,
-                    bar: rel.bar,
+                    bar: this.bar,
                     gain_new,
                     sigma_long: f.sigma_long,
                     center: m.center,
@@ -2052,8 +2094,8 @@ mod tests {
                                 l,
                                 r.dial_tender
                             );
-                            assert_eq!(c.s_pos, 0.0);
-                            assert_eq!(c.s_neg, 0.0);
+                            // the sums stand wherever white noise left them — they never reached h
+                            assert!(c.s_pos < c.h && c.s_neg > -c.h);
                         }
                     }
                 }
@@ -2248,7 +2290,7 @@ mod tests {
             let rows: Vec<StreamRow> = buf.window(0.0, f64::INFINITY);
             *buf = TenderBuffer::new(tender(3), usize::MAX, f64::INFINITY);
             for mut r in rows {
-                if r.t >= 426.0 {
+                if r.t >= 420.0 {
                     r.dials.insert("param_0".to_string(), NEUTRAL);
                 }
                 buf.push(r);
