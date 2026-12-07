@@ -255,11 +255,30 @@ pub fn fit_group(
     wants: &Wants,
     k: f64,
 ) -> Option<GroupFit> {
+    fit_group_at(stream, group, listener, wants, k, None)
+}
+
+/// [`fit_group`] with the window ending at `t_end` on the listener's clock — excluded
+/// — instead of through its last row: the alarm's reference fit reads the W before its
+/// detection window, and never a row inside it.
+fn fit_group_at(
+    stream: &Buffers,
+    group: &str,
+    listener: &str,
+    wants: &Wants,
+    k: f64,
+    t_end: Option<f64>,
+) -> Option<GroupFit> {
     let buf = stream.get(&(group.to_string(), listener.to_string()))?;
-    let now = buf.last()?.t;
+    let now = match t_end {
+        Some(t) => t,
+        None => buf.last()?.t,
+    };
     let w = wants.max_window_secs;
-    // the window on the listener's clock, through its last row
-    let rows = buf.window(now - w, f64::INFINITY);
+    // the window on the listener's clock, through its last row — or through t_end,
+    // which it leaves out
+    let t1 = t_end.unwrap_or(f64::INFINITY);
+    let rows = buf.window(now - w, t1);
     if rows.is_empty() {
         return None;
     }
@@ -281,6 +300,9 @@ pub fn fit_group(
         for r in tbuf.iter() {
             if r.t < now - w {
                 continue;
+            }
+            if r.t >= t1 {
+                break; // the rows are in time order
             }
             for p in r.dials.keys() {
                 if !params.contains(&p) {
@@ -388,11 +410,13 @@ pub fn fit_group(
                     .collect();
                 let sigma_short = fit.sigma;
                 let rho1 = stream_fit::lag1(&fit.residual).clamp(-0.5, 0.9);
-                // the long trailing window: the whole buffer, explained by the gains
-                // just fitted — the regime's scatter, floored at the short window's.
-                // Every column from its OWN tender's rows, as in the short window.
+                // the long trailing window: the whole buffer before the window's end,
+                // explained by the gains just fitted — the regime's scatter, floored at
+                // the short window's. Every column from its OWN tender's rows, as in
+                // the short window.
                 let (long_at, long_y): (Vec<f64>, Vec<f64>) = buf
                     .iter()
+                    .filter(|r| r.t < t1)
                     .filter_map(|r| r.readings.get(key).map(|v| (r.t, *v)))
                     .filter(|(_, v)| v.is_finite())
                     .unzip();
@@ -614,6 +638,13 @@ pub fn consistency(
 // samples inside the detection window are scored against a clean map and never
 // accumulate toward the wrong side; the fit's own sliding window (`fit_group`, the
 // map's RE-estimate) is left as it is — W bounds the re-estimate, never the detection.
+// A change the reference window has absorbed is silent: the map has re-estimated.
+//
+// The dial's center is measured, not known: the midhinge of its values over the
+// reference window (robust to a round's push inside it, the rest of a symmetric
+// pattern), its spread the loudest excursion from it — a sample within a tenth of the
+// spread is at the center and skipped. The own dial has no CUSUM: the budget is
+// shared over the cross relationships, and the own curve is the rounds' business.
 //
 // The evaluation is a pure function of the buffers (no state to lose); the ONE piece
 // of state is the latch — which episodes were spoken and when — so an episode speaks
@@ -626,7 +657,7 @@ pub fn hold_secs(wants: &Wants) -> f64 {
 }
 
 /// Which way the dial's share moved at the crossing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Direction {
     Up,
@@ -725,6 +756,31 @@ pub struct GroupAlarm {
     pub error: Option<String>,
 }
 
+/// A sample below this fraction of the dial's spread is at its center: skipped.
+const CENTER_FRACTION: f64 = 0.1;
+
+/// The midhinge of sorted values — (Q1 + Q3) / 2 by nearest rank: the center of a
+/// symmetric two-level pattern, of a sparse one, and of a dial mostly at rest with a
+/// round's push inside the window alike.
+fn midhinge(sorted: &[f64]) -> f64 {
+    if sorted.is_empty() {
+        return f64::NAN;
+    }
+    let q = |f: f64| sorted[((sorted.len() as f64 - 1.0) * f).round() as usize];
+    0.5 * (q(0.25) + q(0.75))
+}
+
+/// One moving column of the reference fit, resampled on the detection rows, with its
+/// pattern's center and spread as the reference window saw it.
+struct Moving<'a> {
+    rel: &'a Relationship,
+    /// The dial's value at each detection timestamp; empty when the tender's rows do
+    /// not carry the dial over them.
+    values: Vec<f64>,
+    center: f64,
+    spread: f64,
+}
+
 /// Evaluate the alarm for one listener against the group: the reference fit over the
 /// W before the detection window, the CUSUM over the detection window per cross
 /// relationship and reading key. `None` when the listener has no rows in the group.
@@ -736,12 +792,293 @@ pub fn alarm_group(
     wants: &Wants,
     k: f64,
 ) -> Option<GroupAlarm> {
-    todo!("the alarm's evaluation: the reference fit, the demodulation, the CUSUM replay")
+    let key = (group.to_string(), listener.to_string());
+    let buf = stream.get(&key)?;
+    let now = buf.last()?.t;
+    let d = wants.notice_within_secs;
+    let reference = (now - d - wants.max_window_secs, now - d);
+    let detection = (now - d, now);
+    let det = buf.window(detection.0, f64::INFINITY);
+    let det_at: Vec<f64> = det.iter().map(|r| r.t).collect();
+    let reference_at: Vec<f64> = buf
+        .iter()
+        .map(|r| r.t)
+        .filter(|&t| t >= reference.0 && t < reference.1)
+        .collect();
+
+    let empty = |error: String, params: Option<FitParams>, fits: Vec<ListenerAlarm>| GroupAlarm {
+        listener: listener.to_string(),
+        reference,
+        detection,
+        params,
+        fits,
+        error: Some(error),
+    };
+    let Some(gf) = fit_group_at(stream, group, listener, wants, k, Some(reference.1)) else {
+        return Some(empty(
+            format!(
+                "no rows of this listener inside the reference window [{:.1}, {:.1})",
+                reference.0, reference.1
+            ),
+            None,
+            Vec::new(),
+        ));
+    };
+    let fits: Vec<&ListenerFit> = gf
+        .fits
+        .iter()
+        .filter(|f| reading.is_none_or(|r| r == f.reading))
+        .collect();
+    let Some(first) = fits.iter().find(|f| f.error.is_none()) else {
+        let errors = fits
+            .iter()
+            .map(|f| ListenerAlarm {
+                reading: f.reading.clone(),
+                error: f.error.clone(),
+                relationships: Vec::new(),
+            })
+            .collect();
+        let error = fits
+            .first()
+            .and_then(|f| f.error.clone())
+            .unwrap_or_else(|| "no reading key over the reference window".to_string());
+        return Some(empty(error, gf.params, errors));
+    };
+
+    // the moving columns, resampled on the detection rows; the dial's pattern as the
+    // reference window saw it (on the listener's timestamps)
+    let moving: Vec<Moving<'_>> = first
+        .relationships
+        .iter()
+        .filter(|r| r.bar.is_finite())
+        .map(|rel| {
+            let tbuf = stream.get(&(group.to_string(), rel.dial_tender.clone()));
+            let values = tbuf
+                .map(|b| column_values(b.iter(), &rel.dial_param, &det_at))
+                .unwrap_or_default();
+            let mut seen: Vec<f64> = tbuf
+                .map(|b| column_values(b.iter(), &rel.dial_param, &reference_at))
+                .unwrap_or_default();
+            seen.retain(|v| v.is_finite());
+            seen.sort_by(f64::total_cmp);
+            let center = midhinge(&seen);
+            let spread = seen
+                .iter()
+                .filter(|v| (**v - center).is_finite())
+                .map(|v| (v - center).abs())
+                .fold(0.0, f64::max);
+            Moving {
+                rel,
+                values,
+                center,
+                spread,
+            }
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    for f in fits {
+        if let Some(e) = &f.error {
+            out.push(ListenerAlarm {
+                reading: f.reading.clone(),
+                error: Some(e.clone()),
+                relationships: Vec::new(),
+            });
+            continue;
+        }
+        // this key's gain per moving column, in the relationships' order
+        let gains: Vec<f64> = moving
+            .iter()
+            .map(|m| {
+                f.relationships
+                    .iter()
+                    .find(|r| {
+                        r.dial_tender == m.rel.dial_tender && r.dial_param == m.rel.dial_param
+                    })
+                    .map_or(f64::NAN, |r| r.gain)
+            })
+            .collect();
+        // every detection row's residual against the reference
+        let residuals: Vec<Option<f64>> = det
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let y = row.readings.get(&f.reading).copied()?;
+                if !y.is_finite() {
+                    return None;
+                }
+                let explained = f.rest
+                    + moving
+                        .iter()
+                        .zip(&gains)
+                        .map(|(m, g)| g * m.values.get(i).copied().unwrap_or(f64::NAN))
+                        .sum::<f64>();
+                Some(y - explained)
+            })
+            .collect();
+        let mut relationships = Vec::new();
+        for (mi, m) in moving.iter().enumerate() {
+            let rel = m.rel;
+            if rel.dial_tender == listener {
+                relationships.push(RelationshipAlarm {
+                    dial_tender: rel.dial_tender.clone(),
+                    dial_param: rel.dial_param.clone(),
+                    cusum: None,
+                    why: Some("own dial: the budget counts the cross relationships".to_string()),
+                });
+                continue;
+            }
+            let Some(params) = gf.params else {
+                relationships.push(RelationshipAlarm {
+                    dial_tender: rel.dial_tender.clone(),
+                    dial_param: rel.dial_param.clone(),
+                    cusum: None,
+                    why: Some("no parameters: the reference fit has no rate".to_string()),
+                });
+                continue;
+            };
+            let h = params.h;
+            if !(h.is_finite() && h > 0.0) {
+                relationships.push(RelationshipAlarm {
+                    dial_tender: rel.dial_tender.clone(),
+                    dial_param: rel.dial_param.clone(),
+                    cusum: None,
+                    why: Some(format!("h is {h}: no false-alarm budget to size the CUSUM")),
+                });
+                continue;
+            }
+            if !(f.sigma_long.is_finite() && f.sigma_long > 0.0) {
+                relationships.push(RelationshipAlarm {
+                    dial_tender: rel.dial_tender.clone(),
+                    dial_param: rel.dial_param.clone(),
+                    cusum: None,
+                    why: Some("the residual's scatter is zero: nothing to scale by".to_string()),
+                });
+                continue;
+            }
+            let gain_old = gains[mi];
+            let threshold = CENTER_FRACTION * m.spread;
+            let mut cusum = stream_fit::Cusum::new(k, h);
+            // the fed samples in order: (t, z, the raw residual, the dial's deviation)
+            let mut fed: Vec<(f64, f64, f64, f64)> = Vec::new();
+            let (mut run_pos, mut run_neg) = (0usize, 0usize);
+            let (mut skipped, mut crossings, mut excursion) = (0usize, 0usize, 0.0f64);
+            let mut first_since: Option<usize> = None;
+            let mut last_at: Option<(usize, Direction)> = None;
+            for (i, res) in residuals.iter().enumerate() {
+                let Some(res) = res else { continue };
+                let Some(x) = m.values.get(i) else {
+                    skipped += 1;
+                    continue;
+                };
+                let dev = x - m.center;
+                if !dev.is_finite() {
+                    skipped += 1;
+                    continue;
+                }
+                excursion = excursion.max(dev.abs());
+                if dev.abs() < threshold || dev.signum() == 0.0 {
+                    skipped += 1; // at its center: no information, not fed as zero
+                    continue;
+                }
+                let z = dev.signum() * res / f.sigma_long;
+                let (sp, sn) = cusum.sums();
+                if sp == 0.0 {
+                    run_pos = fed.len();
+                }
+                if sn == 0.0 {
+                    run_neg = fed.len();
+                }
+                fed.push((det_at[i], z, *res, dev));
+                if let Some(drift) = cusum.update(z) {
+                    let direction = Direction::from(drift);
+                    crossings += 1;
+                    let run_start = if direction == Direction::Up {
+                        run_pos
+                    } else {
+                        run_neg
+                    };
+                    first_since.get_or_insert(run_start);
+                    last_at = Some((i, direction));
+                }
+            }
+            let last = last_at.map(|(i, direction)| {
+                let since_idx = first_since.unwrap_or(0);
+                let run = &fed[since_idx..];
+                let n = run.len().max(1) as f64;
+                let dz = run.iter().map(|s| s.1).sum::<f64>() / n;
+                // the lock-in: the demodulated residual's mean over the run, per unit of the dial's mean excursion
+                let demod = run.iter().map(|s| s.3.signum() * s.2).sum::<f64>() / n;
+                let absdev = run.iter().map(|s| s.3.abs()).sum::<f64>() / n;
+                let gain_new = if absdev > 0.0 {
+                    gain_old + demod / absdev
+                } else {
+                    f64::NAN
+                };
+                Alarm {
+                    group: group.to_string(),
+                    listener: listener.to_string(),
+                    reading: f.reading.clone(),
+                    dial_tender: rel.dial_tender.clone(),
+                    dial_param: rel.dial_param.clone(),
+                    direction,
+                    at: det_at[i],
+                    since: fed[since_idx].0,
+                    dz,
+                    gain_old,
+                    bar: rel.bar,
+                    gain_new,
+                    sigma_long: f.sigma_long,
+                    center: m.center,
+                    excursion,
+                    run_samples: run.len(),
+                    fed: fed.len(),
+                    skipped,
+                    crossings,
+                    latched_at: 0.0,
+                }
+            });
+            let (s_pos, s_neg) = cusum.sums();
+            relationships.push(RelationshipAlarm {
+                dial_tender: rel.dial_tender.clone(),
+                dial_param: rel.dial_param.clone(),
+                cusum: Some(CusumState {
+                    k,
+                    h,
+                    s_pos,
+                    s_neg,
+                    window: detection,
+                    fed: fed.len(),
+                    skipped,
+                    crossings,
+                    last,
+                }),
+                why: None,
+            });
+        }
+        out.push(ListenerAlarm {
+            reading: f.reading.clone(),
+            error: None,
+            relationships,
+        });
+    }
+    Some(GroupAlarm {
+        listener: listener.to_string(),
+        reference,
+        detection,
+        params: gf.params,
+        fits: out,
+        error: None,
+    })
 }
 
 /// The crossings one evaluation found.
 pub fn crossings(ga: &GroupAlarm) -> Vec<Alarm> {
-    todo!("the crossings of one evaluation")
+    ga.fits
+        .iter()
+        .flat_map(|f| &f.relationships)
+        .filter_map(|r| r.cusum.as_ref().and_then(|c| c.last.clone()))
+        .collect()
 }
 
 /// The crossings every listener in the group has on one dial — what the walk view of
@@ -754,13 +1091,50 @@ pub fn alarms_for_dial(
     wants: &Wants,
     k: f64,
 ) -> Vec<Alarm> {
-    todo!("every listener's crossings on one dial")
+    let mut listeners: Vec<String> = stream
+        .keys()
+        .filter(|(g, t)| g == group && t != dial_tender)
+        .filter(|(g, t)| {
+            stream
+                .get(&(g.clone(), t.clone()))
+                .is_some_and(|b| !b.is_empty())
+        })
+        .map(|(_, t)| t.clone())
+        .collect();
+    listeners.sort();
+    listeners
+        .iter()
+        .filter_map(|l| alarm_group(stream, group, l, None, wants, k))
+        .flat_map(|g| crossings(&g))
+        .filter(|a| a.dial_param == dial_param)
+        .collect()
 }
 
 /// The log line — one per episode:
 /// `RESIDUAL ALARM: {listener}/{reading} <- {dial}/{param} moved {Δz}σ (gain {old} -> {new} ± {bar})`.
 pub fn alarm_line(a: &Alarm) -> String {
-    todo!("the alarm line")
+    let direction = match a.direction {
+        Direction::Up => "up",
+        Direction::Down => "down",
+    };
+    format!(
+        "RESIDUAL ALARM: {}/{} <- {}/{} moved {:.2}sigma (gain {:.5} -> {:.5} ± {:.5}) | at {:.1} since {:.1}, {} samples, fed {} skipped {}, {} crossings, {}",
+        a.listener,
+        a.reading,
+        a.dial_tender,
+        a.dial_param,
+        a.dz,
+        a.gain_old,
+        a.gain_new,
+        a.bar,
+        a.at,
+        a.since,
+        a.run_samples,
+        a.fed,
+        a.skipped,
+        a.crossings,
+        direction
+    )
 }
 
 /// The aimed levels for the walk view of the dial's tender: the rest and the loudest
@@ -768,7 +1142,26 @@ pub fn alarm_line(a: &Alarm) -> String {
 /// own center and excursion; `[rest − a, rest, rest + a]`, empty when no amplitude is
 /// known — the alarm still stands, the view says so.
 pub fn aimed(a: &Alarm, rest: Option<f64>, loudest: Option<f64>) -> serde_json::Value {
-    todo!("the aimed levels")
+    let rest = rest.filter(|v| v.is_finite()).unwrap_or(a.center);
+    let amplitude = loudest
+        .or(Some(a.excursion))
+        .filter(|x| x.is_finite() && *x > 0.0);
+    let levels: Vec<f64> = amplitude
+        .map(|x| vec![rest - x, rest, rest + x])
+        .unwrap_or_default();
+    let reason = match amplitude {
+        Some(_) => alarm_line(a),
+        None => format!(
+            "{} | no amplitude known for the aimed levels",
+            alarm_line(a)
+        ),
+    };
+    serde_json::json!({
+        "dial": a.dial_param,
+        "levels": levels,
+        "reason": reason,
+        "alarm": a,
+    })
 }
 
 /// [`view`] with the alarm beside it: each relationship's CUSUM state (or why none),
@@ -781,7 +1174,54 @@ pub fn view_with_alarms(
     wants: &Wants,
     k: f64,
 ) -> (serde_json::Value, Option<GroupAlarm>) {
-    todo!("the fit's view with the alarm's state")
+    use serde_json::json;
+    let mut v = view(stream, group, listener, reading, wants, k);
+    let ga = alarm_group(stream, group, listener, reading, wants, k);
+    match &ga {
+        None => v["alarm"] = serde_json::Value::Null,
+        Some(ga) => {
+            v["alarm"] = json!({
+                "reference": ga.reference,
+                "detection": ga.detection,
+                "hold_secs": hold_secs(wants),
+                "k": k,
+                "h": ga.params.map(|p| p.h),
+                "error": ga.error,
+            });
+            if let Some(fits) = v["fits"].as_array_mut() {
+                for f in fits.iter_mut() {
+                    let la = ga
+                        .fits
+                        .iter()
+                        .find(|x| Some(x.reading.as_str()) == f["reading"].as_str());
+                    let Some(rels) = f["relationships"].as_array_mut() else {
+                        continue;
+                    };
+                    for r in rels.iter_mut() {
+                        let ra = la.and_then(|la| {
+                            la.relationships.iter().find(|y| {
+                                Some(y.dial_tender.as_str()) == r["dial_tender"].as_str()
+                                    && Some(y.dial_param.as_str()) == r["dial_param"].as_str()
+                            })
+                        });
+                        match ra {
+                            Some(ra) => {
+                                r["cusum"] = json!(ra.cusum);
+                                r["why"] = json!(ra.why);
+                            }
+                            None => {
+                                r["cusum"] = serde_json::Value::Null;
+                                r["why"] = json!(ga.error.clone().unwrap_or_else(|| {
+                                    "no evaluation for this reading".to_string()
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (v, ga)
 }
 
 /// The one piece of state: which episodes were spoken, and when — so an episode
@@ -797,14 +1237,42 @@ impl AlarmLatch {
         Self::default()
     }
 
+    fn key(a: &Alarm) -> (String, String, String, String, String, Direction) {
+        (
+            a.group.clone(),
+            a.listener.clone(),
+            a.reading.clone(),
+            a.dial_tender.clone(),
+            a.dial_param.clone(),
+            a.direction,
+        )
+    }
+
     /// Latch the crossings of one evaluation; returns the NEW episodes (those the
     /// caller logs). An episode inside its hold keeps its first `latched_at` and takes
     /// the evaluation's sharper numbers (the run grows while the change is in view).
+    /// What the hold released is dropped here.
     pub fn observe(&mut self, found: Vec<Alarm>, hold: f64, now: f64) -> Vec<Alarm> {
-        todo!("latch the crossings, return the new episodes")
+        self.held.retain(|_, h| now - h.latched_at <= hold);
+        let mut fresh = Vec::new();
+        for mut a in found {
+            match self.held.get_mut(&Self::key(&a)) {
+                Some(held) => {
+                    a.latched_at = held.latched_at;
+                    *held = a;
+                }
+                None => {
+                    a.latched_at = now;
+                    self.held.insert(Self::key(&a), a.clone());
+                    fresh.push(a);
+                }
+            }
+        }
+        fresh
     }
 
-    /// The latched alarms on one dial, any listener, inside the hold — the newest first.
+    /// The latched alarms on one dial, any listener, inside the hold — the newest
+    /// crossing first, then by name.
     pub fn active_for_dial(
         &self,
         group: &str,
@@ -813,10 +1281,27 @@ impl AlarmLatch {
         now: f64,
         hold: f64,
     ) -> Vec<Alarm> {
-        todo!("the held alarms on one dial")
+        let mut out: Vec<Alarm> = self
+            .held
+            .values()
+            .filter(|a| {
+                a.group == group
+                    && a.dial_tender == dial_tender
+                    && a.dial_param == dial_param
+                    && now - a.latched_at <= hold
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|x, y| {
+            y.at.total_cmp(&x.at)
+                .then_with(|| x.listener.cmp(&y.listener))
+                .then_with(|| x.reading.cmp(&y.reading))
+        });
+        out
     }
 
-    /// The latched alarms of one listener, inside the hold — the newest first.
+    /// The latched alarms of one listener, inside the hold — the newest crossing
+    /// first, then by name.
     pub fn active_for_listener(
         &self,
         group: &str,
@@ -824,13 +1309,27 @@ impl AlarmLatch {
         now: f64,
         hold: f64,
     ) -> Vec<Alarm> {
-        todo!("the held alarms of one listener")
+        let mut out: Vec<Alarm> = self
+            .held
+            .values()
+            .filter(|a| a.group == group && a.listener == listener && now - a.latched_at <= hold)
+            .cloned()
+            .collect();
+        out.sort_by(|x, y| {
+            y.at.total_cmp(&x.at)
+                .then_with(|| x.dial_tender.cmp(&y.dial_tender))
+                .then_with(|| x.dial_param.cmp(&y.dial_param))
+        });
+        out
     }
 
+    /// How many episodes stand — the tests' count.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.held.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.held.is_empty()
     }
