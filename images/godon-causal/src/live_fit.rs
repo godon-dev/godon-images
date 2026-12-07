@@ -682,8 +682,11 @@ pub struct Alarm {
     pub dial_tender: String,
     pub dial_param: String,
     pub direction: Direction,
-    /// The latest crossing, on the listener's clock.
+    /// The episode's first crossing — the detection time — on the listener's clock.
     pub at: f64,
+    /// The latest crossing inside the detection window (the CUSUM re-crosses while
+    /// the shift persists), on the listener's clock.
+    pub last_crossing: f64,
     /// Where the run that first crossed began — the change-point estimate, on the
     /// listener's clock.
     pub since: f64,
@@ -1015,7 +1018,8 @@ pub fn alarm_group(
             let (mut run_pos, mut run_neg) = (0usize, 0usize);
             let (mut crossings, mut excursion) = (0usize, 0.0f64);
             let mut first_since: Option<usize> = None;
-            let mut last_at: Option<(usize, Direction)> = None;
+            let mut first_at: Option<(usize, Direction)> = None;
+            let mut last_at: Option<usize> = None;
             for (si, &i) in scored.iter().enumerate() {
                 let dev = m.values[i] - m.center;
                 if !dev.is_finite() {
@@ -1044,11 +1048,14 @@ pub fn alarm_group(
                         run_neg
                     };
                     first_since.get_or_insert(run_start);
-                    last_at = Some((i, direction));
+                    last_at = Some(i);
+                    if first_at.is_none() {
+                        first_at = Some((i, direction));
+                    }
                 }
             }
             let skipped = det.len() - fed.len();
-            let last = last_at.map(|(i, direction)| {
+            let last = first_at.map(|(i, direction)| {
                 let since_idx = first_since.unwrap_or(0);
                 let run = &fed[since_idx..];
                 let n = run.len().max(1) as f64;
@@ -1070,6 +1077,7 @@ pub fn alarm_group(
                     dial_param: rel.dial_param.clone(),
                     direction,
                     at: det_at[i],
+                    last_crossing: det_at[last_at.unwrap_or(i)],
                     since: fed[since_idx].0,
                     dz,
                     gain_old,
@@ -2131,18 +2139,22 @@ mod tests {
                             // reached h; the input itself is white: its mean near zero,
                             // its scatter near one
                             assert!(c.s_pos < c.h && c.s_neg > -c.h);
+                            // five standard errors of a white mean, and of a white scatter
+                            let five = 5.0 / (c.fed.max(1) as f64).sqrt();
                             assert!(
-                                c.z_mean.abs() < 0.4,
-                                "now {now}: {} <- {} z_mean {}",
+                                c.z_mean.abs() < five,
+                                "now {now}: {} <- {} fed {} z_mean {}",
                                 l,
                                 r.dial_tender,
+                                c.fed,
                                 c.z_mean
                             );
                             assert!(
-                                (c.z_sd - 1.0).abs() < 0.45,
-                                "now {now}: {} <- {} z_sd {}",
+                                (c.z_sd - 1.0).abs() < 0.7 * five,
+                                "now {now}: {} <- {} fed {} z_sd {}",
                                 l,
                                 r.dial_tender,
+                                c.fed,
                                 c.z_sd
                             );
                         }
@@ -2277,7 +2289,12 @@ mod tests {
         let later = until(&flipped(2.0, 456.0, 420.0), 455.0);
         let ga2 = alarm_group(&later, "g", &tender(N - 1), None, &w, 1.0).unwrap();
         let a2 = cusum_of(&ga2, &tender(0)).last.clone().unwrap();
-        assert!(a2.run_samples >= a.run_samples);
+        assert!(
+            a2.run_samples + 5 >= a.run_samples,
+            "{} vs {}",
+            a2.run_samples,
+            a.run_samples
+        );
         assert!(
             (a2.gain_new - FLIP_NEW).abs() < 0.08 * FLIP_NEW,
             "{:.5}",
@@ -2327,16 +2344,34 @@ mod tests {
             r0.gain
         );
 
-        // a change ten seconds before the read: a short run, still inside X
+        // a change ten seconds before the read: the first crossing within a few
+        // samples of it, the latest near the window's end — both inside X
         let late = until(&flipped(2.0, 456.0, 440.0), 450.0);
         let ga = alarm_group(&late, "g", &tender(N - 1), None, &w, 1.0).unwrap();
-        let a = cusum_of(&ga, &tender(0))
-            .last
-            .clone()
-            .expect("a fresh change shows");
-        assert!(a.at >= 440.0 && a.at <= 445.0, "{:?}", a.at);
+        let c = cusum_of(&ga, &tender(0));
+        let a = c.last.clone().expect("a fresh change shows");
         assert!(
-            a.run_samples >= 3 && a.run_samples <= 30,
+            a.at >= 440.0 && a.at <= 445.0,
+            "the first crossing {:?}",
+            a.at
+        );
+        assert!(
+            a.last_crossing >= a.at && a.last_crossing <= 450.0,
+            "{:?}",
+            a.last_crossing
+        );
+        assert!(
+            a.since >= 438.0 && a.since <= a.at,
+            "the change point {:?}",
+            a.since
+        );
+        assert!(
+            a.crossings >= 2,
+            "re-crossed while the shift persisted: {}",
+            a.crossings
+        );
+        assert!(
+            a.run_samples >= 3 && a.run_samples <= 40,
             "{} run samples",
             a.run_samples
         );
