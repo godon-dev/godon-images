@@ -722,6 +722,11 @@ pub struct CusumState {
     pub fed: usize,
     pub skipped: usize,
     pub crossings: usize,
+    /// The fed input's mean and scatter, in σ_long units — white under no change
+    /// (the mean near zero, the scatter near one); a biased or inflated input shows
+    /// here before any crossing does.
+    pub z_mean: f64,
+    pub z_sd: f64,
     pub last: Option<Alarm>,
 }
 
@@ -1081,6 +1086,19 @@ pub fn alarm_group(
                 }
             });
             let (s_pos, s_neg) = cusum.sums();
+            let zs: Vec<f64> = fed.iter().map(|s| s.1).collect();
+            let z_mean = if zs.is_empty() {
+                f64::NAN
+            } else {
+                zs.iter().sum::<f64>() / zs.len() as f64
+            };
+            let z_sd = if zs.len() > 1 {
+                (zs.iter().map(|z| (z - z_mean) * (z - z_mean)).sum::<f64>()
+                    / (zs.len() - 1) as f64)
+                    .sqrt()
+            } else {
+                f64::NAN
+            };
             relationships.push(RelationshipAlarm {
                 dial_tender: rel.dial_tender.clone(),
                 dial_param: rel.dial_param.clone(),
@@ -1093,6 +1111,8 @@ pub fn alarm_group(
                     fed: fed.len(),
                     skipped,
                     crossings,
+                    z_mean,
+                    z_sd,
                     last,
                 }),
                 why: None,
@@ -1148,7 +1168,7 @@ pub fn alarms_for_dial(
         .iter()
         .filter_map(|l| alarm_group(stream, group, l, None, wants, k))
         .flat_map(|g| crossings(&g))
-        .filter(|a| a.dial_param == dial_param)
+        .filter(|a| a.dial_tender == dial_tender && a.dial_param == dial_param)
         .collect()
 }
 
@@ -1493,13 +1513,16 @@ pub(crate) mod bench_world {
     /// Fly the world into the buffers. `sender_round: Some((push_start, cut, pause_end))`
     /// adds a +10 dial-unit push on tender 1's dial over the push window (the round),
     /// everything else as the murmur says; `flip_at` inverts the edge node-1 → node-6
-    /// from that time on. Returns the buffers and every tender's last trial time.
+    /// from that time on; `still_from: Some((tender, t))` holds that tender's dial at
+    /// its center from t on — the readings follow, as the world would write them.
+    /// Returns the buffers and every tender's last trial time.
     pub fn fly_world(
         world: &World,
         delta: f64,
         until: f64,
         sender_round: Option<(f64, f64, f64)>,
         flip_at: Option<f64>,
+        still_from: Option<(usize, f64)>,
     ) -> (Buffers, Vec<f64>) {
         let mut rng = Rng(0x5eed_1234_5678_9abc);
         let mut events: Vec<(f64, usize, usize)> = Vec::new();
@@ -1546,6 +1569,11 @@ pub(crate) mod bench_world {
                     d += 10.0;
                 }
             }
+            if let Some((who, from)) = still_from {
+                if i == who && t >= from {
+                    d = NEUTRAL;
+                }
+            }
             dial[i] = d;
             let reading = world_now.readout(&dial, i) + noise[i][k];
             stream
@@ -1569,7 +1597,12 @@ pub(crate) mod bench_world {
         until: f64,
         sender_round: Option<(f64, f64, f64)>,
     ) -> (Buffers, Vec<f64>) {
-        fly_world(&World::mesh(), delta, until, sender_round, None)
+        fly_world(&World::mesh(), delta, until, sender_round, None, None)
+    }
+
+    /// The intact mesh until `flip_at`, the edge node-1 → node-6 inverted from then on.
+    pub fn fly_flipped(delta: f64, until: f64, flip_at: f64) -> (Buffers, Vec<f64>) {
+        fly_world(&World::mesh(), delta, until, None, Some(flip_at), None)
     }
 
     /// The buffers as they stood at `t_end` on every tender's clock: the rows before
@@ -2034,7 +2067,7 @@ mod tests {
     const FLIP_NEW: f64 = 4.4464 / 100.0;
 
     fn flipped(delta: f64, until: f64, flip_at: f64) -> Buffers {
-        fly_world(&World::mesh(), delta, until, None, Some(flip_at)).0
+        fly_flipped(delta, until, flip_at).0
     }
 
     /// The CUSUM state of one (listener, reading) ← (dial, param) in an evaluation.
@@ -2094,8 +2127,24 @@ mod tests {
                                 l,
                                 r.dial_tender
                             );
-                            // the sums stand wherever white noise left them — they never reached h
+                            // the sums stand wherever white noise left them — they never
+                            // reached h; the input itself is white: its mean near zero,
+                            // its scatter near one
                             assert!(c.s_pos < c.h && c.s_neg > -c.h);
+                            assert!(
+                                c.z_mean.abs() < 0.4,
+                                "now {now}: {} <- {} z_mean {}",
+                                l,
+                                r.dial_tender,
+                                c.z_mean
+                            );
+                            assert!(
+                                (c.z_sd - 1.0).abs() < 0.45,
+                                "now {now}: {} <- {} z_sd {}",
+                                l,
+                                r.dial_tender,
+                                c.z_sd
+                            );
                         }
                     }
                 }
@@ -2250,17 +2299,32 @@ mod tests {
         assert!((c.last.is_none()));
 
         // a change inside the reference window (at 400: a third of it): the
-        // detection rows still carry two thirds of the shift — the map has not
-        // caught up, the alarm stands, downward
+        // reference gain is a compromise, and the detection rows still carry the
+        // rest of the shift — the map has not caught up and the input shows it. (A
+        // third of a 2.8σ move at this murmur sits near the edge of what the CUSUM
+        // can cross inside X; the crossing is not promised here — the sign is.)
         let partly = until(&flipped(2.0, 456.0, 400.0), 450.0);
         let ga = alarm_group(&partly, "g", &tender(N - 1), None, &w, 1.0).unwrap();
-        let a = cusum_of(&ga, &tender(0)).last.clone().expect("still shows");
-        assert_eq!(a.direction, Direction::Down);
-        assert!(a.at < 450.0);
+        let c = cusum_of(&ga, &tender(0));
         assert!(
-            a.gain_old < FLIP_OLD && a.gain_old > FLIP_NEW,
+            c.z_mean < -0.5,
+            "the remaining shift shows in the input: {}",
+            c.z_mean
+        );
+        assert!(c.z_mean > -2.0, "a third of it, not all: {}", c.z_mean);
+        if let Some(a) = &c.last {
+            assert_eq!(a.direction, Direction::Down, "never the wrong way");
+        }
+        let gf_ref = fit_group_at(&partly, "g", &tender(N - 1), &w, 1.0, Some(c.window.0)).unwrap();
+        let r0 = gf_ref.fits[0]
+            .relationships
+            .iter()
+            .find(|r| r.dial_tender == tender(0))
+            .unwrap();
+        assert!(
+            r0.gain < FLIP_OLD && r0.gain > FLIP_NEW,
             "the reference is a compromise: {:.5}",
-            a.gain_old
+            r0.gain
         );
 
         // a change ten seconds before the read: a short run, still inside X
@@ -2281,21 +2345,10 @@ mod tests {
     #[test]
     fn the_demodulation_skips_a_dial_at_its_center_and_feeds_a_moving_one() {
         let w = Wants::default();
-        let (mut full, _) = fly(2.0, 456.0, None);
-        // tender 4's dial sits exactly at its center over the last 30 s: the
-        // relationship is still a column (it moved in the reference window), but
-        // the detection window feeds nothing and skips everything
-        {
-            let buf = full.get_mut(&("g".to_string(), tender(3))).unwrap();
-            let rows: Vec<StreamRow> = buf.window(0.0, f64::INFINITY);
-            *buf = TenderBuffer::new(tender(3), usize::MAX, f64::INFINITY);
-            for mut r in rows {
-                if r.t >= 420.0 {
-                    r.dials.insert("param_0".to_string(), NEUTRAL);
-                }
-                buf.push(r);
-            }
-        }
+        // tender 4's dial sits exactly at its center from 420 s on — the readings
+        // follow, as the world writes them: the relationship is still a column (it
+        // moved in the reference window), but the detection window feeds nothing
+        let (full, _) = fly_world(&World::mesh(), 2.0, 456.0, None, None, Some((3, 420.0)));
         let stream = until(&full, 456.0);
         let ga = alarm_group(&stream, "g", &tender(N - 1), None, &w, 1.0).unwrap();
         let c = cusum_of(&ga, &tender(3));
@@ -2324,29 +2377,21 @@ mod tests {
     #[test]
     fn a_dial_that_never_moved_has_no_cusum_and_says_so() {
         let w = Wants::default();
-        let (mut full, _) = fly(2.0, 456.0, None);
-        let still = full.get_mut(&("g".to_string(), tender(3))).unwrap();
-        let rows: Vec<StreamRow> = still
-            .window(0.0, f64::INFINITY)
-            .into_iter()
-            .map(|mut r| {
-                r.dials.insert("param_0".to_string(), NEUTRAL);
-                r
-            })
-            .collect();
-        *still = TenderBuffer::new(tender(3), usize::MAX, f64::INFINITY);
-        for r in rows {
-            still.push(r);
-        }
+        // tender 4's dial never moves from its center — the readings follow
+        let (full, _) = fly_world(&World::mesh(), 2.0, 456.0, None, None, Some((3, 0.0)));
         let stream = until(&full, 456.0);
         let ga = alarm_group(&stream, "g", &tender(N - 1), None, &w, 1.0).unwrap();
         let r = rel_state(&ga, &tender(3));
         assert!(r.cusum.is_none());
         assert!(r.why.as_deref().unwrap().contains("still"), "{:?}", r.why);
+        let c = cusum_of(&ga, &tender(0));
         assert!(
-            rel_state(&ga, &tender(0)).cusum.is_some(),
-            "a moving dial keeps its CUSUM"
+            c.last.is_none(),
+            "a consistent world alarms nowhere: {:?}",
+            c.last
         );
+        assert!(c.z_mean.abs() < 0.3, "white: {}", c.z_mean);
+        assert!((c.z_sd - 1.0).abs() < 0.3, "in σ_long units: {}", c.z_sd);
     }
 
     #[test]
@@ -2500,6 +2545,16 @@ mod tests {
         assert!(c["last"]["direction"].as_str() == Some("down"));
         assert!(c["last"]["at"].as_f64().unwrap() >= 420.0);
         assert_eq!(c["last"]["listener"], "tender-5");
+        assert!(
+            c["z_mean"].as_f64().unwrap() < -0.5,
+            "the input's mean {}",
+            c["z_mean"]
+        );
+        assert!(
+            c["z_sd"].as_f64().unwrap() > 0.3 && c["z_sd"].as_f64().unwrap() < 3.0,
+            "{}",
+            c["z_sd"]
+        );
         for j in 1..5 {
             let r = rels
                 .iter()
@@ -2632,6 +2687,7 @@ mod tests {
         latch.observe(found.clone(), hold, 0.0);
         let mut up = found[0].clone();
         up.direction = Direction::Up;
+        up.at += 1.0;
         latch.observe(vec![up], hold, 1.0);
         let active = latch.active_for_dial("g", &tender(0), "param_0", 2.0, hold);
         let dirs: Vec<&str> = active
