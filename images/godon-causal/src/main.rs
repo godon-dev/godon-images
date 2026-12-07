@@ -5832,7 +5832,7 @@ mod alarm_tests {
     //! flown through the stream buffers (`live_fit::bench_world`), the edge node-1 →
     //! node-6 inverted at 420 s.
     use super::*;
-    use crate::live_fit::bench_world::{fly_world, tender, until, World, N};
+    use crate::live_fit::bench_world::{fly_flipped, tender, until, N};
 
     fn fit_query(group: &str) -> Query<FitViewParams> {
         Query(FitViewParams {
@@ -5853,7 +5853,7 @@ mod alarm_tests {
 
     async fn seeded() -> Arc<AppState> {
         let state = Arc::new(AppState::new(TrialReader::from_env()));
-        let (stream, _) = fly_world(&World::mesh(), 2.0, 456.0, None, Some(420.0));
+        let (stream, _) = fly_flipped(2.0, 456.0, 420.0);
         *state.stream.write().await = until(&stream, 450.0);
         state
     }
