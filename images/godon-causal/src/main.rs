@@ -59,6 +59,10 @@ struct AppState {
     /// touches a database; the capture snapshots and the logs stay the record. Kept in
     /// name order (`live_fit::Buffers`): the fit's columns follow it.
     stream: RwLock<live_fit::Buffers>,
+    /// The alarm's latch (keeping chain 2): which episodes were spoken and when — the
+    /// one piece of state the alarm keeps; the detection itself is a pure function of
+    /// the stream's buffers.
+    alarms: RwLock<live_fit::AlarmLatch>,
     /// The local ground (rung 5): ambience entries per (group, tender,
     /// param, channel, baseline) — the own-effects measured where the
     /// tender lives. Write-through on bank, boot-restored, curves
@@ -298,6 +302,7 @@ impl AppState {
             ambiences: ambiences::AmbienceRegistry::new(),
             anchors: RwLock::new(HashMap::new()),
             stream: RwLock::new(live_fit::Buffers::new()),
+            alarms: RwLock::new(live_fit::AlarmLatch::new()),
             wander: RwLock::new(HashMap::new()),
             tables_ensured: std::sync::atomic::AtomicBool::new(false),
             walker_state: tokio::sync::OnceCell::new(),
@@ -4217,11 +4222,14 @@ pub(crate) fn self_receiver_entry(
 /// The notebook page: every banked curve of this sender's param, with its
 /// levels, gaps (carrying each gap's own bars_sum), and convergence. The
 /// walker is a pure function of this view — no RAM state to lose.
+/// `aimed` is the residual alarm's level list for this dial (keeping chain 2),
+/// present while an alarm on it stands — it outranks the rota; `None` otherwise.
 pub(crate) fn assemble_walk_view(
     sender_id: &str,
     param: &str,
     refinement_level: u32,
     entries: &[crate::probe_curves::CurveEntry],
+    aimed: Option<&serde_json::Value>,
 ) -> serde_json::Value {
     let curves: Vec<serde_json::Value> = entries
         .iter()
@@ -4241,6 +4249,7 @@ pub(crate) fn assemble_walk_view(
         "param": param,
         "refinement_level": refinement_level,
         "curves": curves,
+        "aimed": aimed,
     })
 }
 
@@ -4437,6 +4446,7 @@ async fn walk_view(
         &params.param,
         refinement_level,
         &entries,
+        None,
     ))
 }
 
@@ -5440,8 +5450,22 @@ mod tests {
             mk_entry("S", "R1", "param_1", "objective_0", vec![50.0]),
             mk_entry("OTHER", "R1", "param_0", "objective_0", vec![0.0]),
         ];
-        let view = assemble_walk_view("S", "param_0", 2, &entries);
+        let view = assemble_walk_view("S", "param_0", 2, &entries, None);
         assert_eq!(view["refinement_level"], 2);
+        assert!(view["aimed"].is_null(), "no alarm, nothing aimed");
+        // an alarm's level list rides the page beside the curves
+        let aimed = serde_json::json!({
+            "dial": "param_0",
+            "levels": [25.0, 50.0, 75.0],
+            "reason": "RESIDUAL ALARM: R1 <- S",
+        });
+        let with = assemble_walk_view("S", "param_0", 2, &entries, Some(&aimed));
+        assert_eq!(with["aimed"], aimed);
+        assert_eq!(
+            with["curves"].as_array().unwrap().len(),
+            2,
+            "the curves are unchanged"
+        );
         let curves = view["curves"].as_array().unwrap();
         assert_eq!(curves.len(), 2, "only this sender's this-param curves");
         let self_curve = curves.iter().find(|c| c["receiver_id"] == "S").unwrap();
@@ -5718,5 +5742,144 @@ mod stream_tests {
         )
         .await;
         assert_eq!(view["count"].as_u64(), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod alarm_tests {
+    //! The alarm's doors (keeping chain 2): `GET /fit/{tender}` carries the CUSUM's
+    //! state per relationship and the latched alarms; the walk view carries the aimed
+    //! levels while an alarm on its dial stands. The world is the chain-0 proof's,
+    //! flown through the stream buffers (`live_fit::bench_world`), the edge node-1 →
+    //! node-6 inverted at 420 s.
+    use super::*;
+    use crate::live_fit::bench_world::{fly_world, tender, until, World, N};
+
+    fn fit_query(group: &str) -> Query<FitViewParams> {
+        Query(FitViewParams {
+            group: Some(group.to_string()),
+            reading: None,
+            notice_within_secs: None,
+            false_alarms_per_hour: None,
+            k: None,
+        })
+    }
+
+    fn walk_query(group: &str) -> Query<WalkViewParams> {
+        Query(WalkViewParams {
+            param: "param_0".to_string(),
+            group: Some(group.to_string()),
+        })
+    }
+
+    async fn seeded() -> Arc<AppState> {
+        let state = Arc::new(AppState::new(TrialReader::from_env()));
+        let (stream, _) = fly_world(&World::mesh(), 2.0, 456.0, None, Some(420.0));
+        *state.stream.write().await = until(&stream, 450.0);
+        state
+    }
+
+    #[tokio::test]
+    async fn the_fit_view_carries_the_cusum_state_and_the_latched_alarm() {
+        let state = seeded().await;
+        let v = get_fit(State(state.clone()), Path(tender(N - 1)), fit_query("g"))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(v["tender"], tender(N - 1));
+        assert_eq!(
+            v["alarm"]["reference"][1], v["alarm"]["detection"][0],
+            "the reference ends where the detection begins"
+        );
+        let rels = v["fits"][0]["relationships"].as_array().unwrap();
+        let r0 = rels.iter().find(|r| r["dial_tender"] == tender(0)).unwrap();
+        assert_eq!(r0["cusum"]["last"]["direction"], "down");
+        assert!(r0["cusum"]["last"]["at"].as_f64().unwrap() >= 420.0);
+        let alarms = v["alarms"].as_array().unwrap();
+        assert_eq!(alarms.len(), 1, "one episode latched");
+        assert_eq!(alarms[0]["listener"], tender(N - 1));
+        assert_eq!(alarms[0]["dial_tender"], tender(0));
+        assert!(alarms[0]["latched_at"].as_f64().unwrap() > 0.0);
+        assert_eq!(state.alarms.read().await.len(), 1);
+
+        // read again: the same episode, held — never a second
+        let again = get_fit(State(state.clone()), Path(tender(N - 1)), fit_query("g"))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(again["alarms"].as_array().unwrap().len(), 1);
+        assert_eq!(state.alarms.read().await.len(), 1);
+
+        // a listener nobody alarmed: the state is there, the latch is empty for it
+        let quiet = get_fit(State(state.clone()), Path(tender(2)), fit_query("g"))
+            .await
+            .unwrap()
+            .0;
+        assert!(quiet["alarms"].as_array().unwrap().is_empty());
+        assert!(quiet["fits"][0]["relationships"][0]["cusum"].is_object());
+
+        // no rows: no alarm block, no episodes; the k=0 refusal stands
+        let nobody = get_fit(
+            State(state.clone()),
+            Path("nobody".to_string()),
+            fit_query("g"),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(nobody["alarm"].is_null());
+        assert!(nobody["alarms"].as_array().unwrap().is_empty());
+        let refused = get_fit(
+            State(state),
+            Path(tender(N - 1)),
+            Query(FitViewParams {
+                k: Some(0.0),
+                ..fit_query("g").0
+            }),
+        )
+        .await;
+        assert!(refused.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_walk_view_carries_the_aimed_levels_while_the_alarm_stands() {
+        let state = seeded().await;
+        let view = walk_view(State(state.clone()), Path(tender(0)), walk_query("g")).await;
+        assert_eq!(view["sender_id"], tender(0));
+        assert_eq!(view["param"], "param_0");
+        assert_eq!(view["curves"].as_array().unwrap().len(), 0);
+        let aimed = &view["aimed"];
+        assert_eq!(aimed["dial"], "param_0");
+        let levels = aimed["levels"].as_array().unwrap();
+        assert_eq!(levels.len(), 3, "{aimed}");
+        let (l0, l1, l2) = (
+            levels[0].as_f64().unwrap(),
+            levels[1].as_f64().unwrap(),
+            levels[2].as_f64().unwrap(),
+        );
+        assert!((l1 - 50.0).abs() < 0.5, "the rest {l1}");
+        assert!(
+            (l2 - l0 - 4.0).abs() < 0.5,
+            "the murmur's amplitude as the chip: {l0} ..= {l2}"
+        );
+        assert!(l0 < l1 && l1 < l2);
+        let reason = aimed["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(&tender(N - 1)) && reason.contains(&tender(0)),
+            "{reason}"
+        );
+        assert_eq!(aimed["alarm"]["direction"], "down");
+
+        // another dial: nothing aimed
+        let other = walk_view(State(state.clone()), Path(tender(3)), walk_query("g")).await;
+        assert!(other["aimed"].is_null());
+        // another group: nothing aimed
+        let wrong = walk_view(State(state.clone()), Path(tender(0)), walk_query("default")).await;
+        assert!(wrong["aimed"].is_null());
+        // read again: the same episode holds, the latch never grows
+        let again = walk_view(State(state.clone()), Path(tender(0)), walk_query("g")).await;
+        assert_eq!(again["aimed"]["dial"], "param_0");
+        assert_eq!(again["aimed"]["alarm"]["listener"], tender(N - 1));
+        assert_eq!(state.alarms.read().await.len(), 1);
     }
 }
