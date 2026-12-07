@@ -598,64 +598,333 @@ pub fn consistency(
     })
 }
 
+// ─── The alarm: the CUSUM on the demodulated residual ─────────────────────────
+//
+// Per relationship (listener ← dial): the residual of the listener's reading over
+// the DETECTION window — the last X seconds — against a REFERENCE fit, the fit over
+// the W seconds before it, DEMODULATED by the dial's own pattern (residual × the sign
+// of the dial's excursion from its center) and scaled by the relationship's own
+// scatter; a two-sided CUSUM (chain 0's) on that, k and h as derived above. A gain
+// change under a symmetric pattern leaves the raw residual's mean at zero and only
+// changes its energy; the demodulation — a lock-in — turns it into a sustained shift
+// the CUSUM sees. Samples where the dial's pattern is at its center carry no
+// information and are skipped, not fed as zeros.
+//
+// The reference window ends where the detection window begins, so the pre-change
+// samples inside the detection window are scored against a clean map and never
+// accumulate toward the wrong side; the fit's own sliding window (`fit_group`, the
+// map's RE-estimate) is left as it is — W bounds the re-estimate, never the detection.
+//
+// The evaluation is a pure function of the buffers (no state to lose); the ONE piece
+// of state is the latch — which episodes were spoken and when — so an episode speaks
+// once and stays aimed while the map's windows still touch the change.
+
+/// How long a spoken alarm stays aimed: the fit's window plus the detection window —
+/// the span over which the map's own windows still touch the change.
+pub fn hold_secs(wants: &Wants) -> f64 {
+    wants.max_window_secs + wants.notice_within_secs
+}
+
+/// Which way the dial's share moved at the crossing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Up,
+    Down,
+}
+
+impl From<stream_fit::Drift> for Direction {
+    fn from(d: stream_fit::Drift) -> Self {
+        match d {
+            stream_fit::Drift::Up => Direction::Up,
+            stream_fit::Drift::Down => Direction::Down,
+        }
+    }
+}
+
+/// What one relationship's alarm says at one evaluation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Alarm {
+    pub group: String,
+    pub listener: String,
+    pub reading: String,
+    pub dial_tender: String,
+    pub dial_param: String,
+    pub direction: Direction,
+    /// The latest crossing, on the listener's clock.
+    pub at: f64,
+    /// Where the run that first crossed began — the change-point estimate, on the
+    /// listener's clock.
+    pub since: f64,
+    /// The demodulated shift over [since, the window's end), in σ_long units.
+    pub dz: f64,
+    /// The reference fit's gain for the relationship (reading units per dial unit),
+    /// its bar, and the gain the run implies.
+    pub gain_old: f64,
+    pub bar: f64,
+    pub gain_new: f64,
+    pub sigma_long: f64,
+    /// The dial's center the demodulation measured against, and its loudest
+    /// excursion over the detection window — the aimed levels' rest and amplitude
+    /// when no curve knows better.
+    pub center: f64,
+    pub excursion: f64,
+    /// Samples the run counted; the detection window's fed and skipped counts; the
+    /// crossings inside it (the CUSUM resets at each).
+    pub run_samples: usize,
+    pub fed: usize,
+    pub skipped: usize,
+    pub crossings: usize,
+    /// The engine's wall clock when the latch first held this episode.
+    pub latched_at: f64,
+}
+
+/// The CUSUM's state of one relationship at one evaluation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct CusumState {
+    pub k: f64,
+    pub h: f64,
+    pub s_pos: f64,
+    pub s_neg: f64,
+    /// [start, end) of the detection window, on the listener's clock.
+    pub window: (f64, f64),
+    pub fed: usize,
+    pub skipped: usize,
+    pub crossings: usize,
+    pub last: Option<Alarm>,
+}
+
+/// One relationship's alarm state in the view: the CUSUM, or why there is none.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct RelationshipAlarm {
+    pub dial_tender: String,
+    pub dial_param: String,
+    pub cusum: Option<CusumState>,
+    pub why: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ListenerAlarm {
+    pub reading: String,
+    pub error: Option<String>,
+    pub relationships: Vec<RelationshipAlarm>,
+}
+
+/// One listener's alarm evaluation against one reference fit.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct GroupAlarm {
+    pub listener: String,
+    /// The reference window — the fit the residual is measured against.
+    pub reference: (f64, f64),
+    /// The detection window — the rows the CUSUM was fed.
+    pub detection: (f64, f64),
+    /// Derived from the reference fit's own rate and columns.
+    pub params: Option<FitParams>,
+    pub fits: Vec<ListenerAlarm>,
+    /// Why no evaluation ran (no rows in the reference window); `None` when it ran.
+    pub error: Option<String>,
+}
+
+/// Evaluate the alarm for one listener against the group: the reference fit over the
+/// W before the detection window, the CUSUM over the detection window per cross
+/// relationship and reading key. `None` when the listener has no rows in the group.
+pub fn alarm_group(
+    stream: &Buffers,
+    group: &str,
+    listener: &str,
+    reading: Option<&str>,
+    wants: &Wants,
+    k: f64,
+) -> Option<GroupAlarm> {
+    todo!("the alarm's evaluation: the reference fit, the demodulation, the CUSUM replay")
+}
+
+/// The crossings one evaluation found.
+pub fn crossings(ga: &GroupAlarm) -> Vec<Alarm> {
+    todo!("the crossings of one evaluation")
+}
+
+/// The crossings every listener in the group has on one dial — what the walk view of
+/// that dial's tender asks. The dial's own tender is not a listener of itself.
+pub fn alarms_for_dial(
+    stream: &Buffers,
+    group: &str,
+    dial_tender: &str,
+    dial_param: &str,
+    wants: &Wants,
+    k: f64,
+) -> Vec<Alarm> {
+    todo!("every listener's crossings on one dial")
+}
+
+/// The log line — one per episode:
+/// `RESIDUAL ALARM: {listener}/{reading} <- {dial}/{param} moved {Δz}σ (gain {old} -> {new} ± {bar})`.
+pub fn alarm_line(a: &Alarm) -> String {
+    todo!("the alarm line")
+}
+
+/// The aimed levels for the walk view of the dial's tender: the rest and the loudest
+/// level the caller knows (the held value and the walked levels), else the alarm's
+/// own center and excursion; `[rest − a, rest, rest + a]`, empty when no amplitude is
+/// known — the alarm still stands, the view says so.
+pub fn aimed(a: &Alarm, rest: Option<f64>, loudest: Option<f64>) -> serde_json::Value {
+    todo!("the aimed levels")
+}
+
+/// [`view`] with the alarm beside it: each relationship's CUSUM state (or why none),
+/// and the two windows under `alarm`.
+pub fn view_with_alarms(
+    stream: &Buffers,
+    group: &str,
+    listener: &str,
+    reading: Option<&str>,
+    wants: &Wants,
+    k: f64,
+) -> (serde_json::Value, Option<GroupAlarm>) {
+    todo!("the fit's view with the alarm's state")
+}
+
+/// The one piece of state: which episodes were spoken, and when — so an episode
+/// speaks once and stays aimed for the hold. An episode is a (relationship, direction)
+/// inside its hold; a reversal or a lapse starts a new one.
+#[derive(Debug, Default)]
+pub struct AlarmLatch {
+    held: std::collections::HashMap<(String, String, String, String, String, Direction), Alarm>,
+}
+
+impl AlarmLatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Latch the crossings of one evaluation; returns the NEW episodes (those the
+    /// caller logs). An episode inside its hold keeps its first `latched_at` and takes
+    /// the evaluation's sharper numbers (the run grows while the change is in view).
+    pub fn observe(&mut self, found: Vec<Alarm>, hold: f64, now: f64) -> Vec<Alarm> {
+        todo!("latch the crossings, return the new episodes")
+    }
+
+    /// The latched alarms on one dial, any listener, inside the hold — the newest first.
+    pub fn active_for_dial(
+        &self,
+        group: &str,
+        dial_tender: &str,
+        dial_param: &str,
+        now: f64,
+        hold: f64,
+    ) -> Vec<Alarm> {
+        todo!("the held alarms on one dial")
+    }
+
+    /// The latched alarms of one listener, inside the hold — the newest first.
+    pub fn active_for_listener(
+        &self,
+        group: &str,
+        listener: &str,
+        now: f64,
+        hold: f64,
+    ) -> Vec<Alarm> {
+        todo!("the held alarms of one listener")
+    }
+
+    pub fn len(&self) -> usize {
+        self.held.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+}
+
+/// The synthetic bench world as stream rows — the chain-0 proof's world (stream_fit.rs)
+/// flown through the buffers, exactly what `POST /stream` receives on the estate: a
+/// node's readout is its own map of its own dial plus the incoming edges' shares of
+/// the LOWER nodes' readouts (all pairs i < j at 0.7 — the gains cascade 0.7, 1.19,
+/// 2.023, 3.439, 5.846 by distance); own maps are (L − 50) / 100; noise σ = 0.01.
+/// Every tender keeps its own clock (lengths 0.15–0.6 s), its dial carries a
+/// square-wave murmur of `delta` units around 50 with its own period (2..6 trials;
+/// node 6 sparse). Shared by this module's tests and the handlers' tests in main.rs.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::stream_fit::{fit as chain0_fit, h_for_arl0};
+pub(crate) mod bench_world {
+    use super::{Buffers, StreamRow, TenderBuffer};
 
-    // ─── The synthetic bench world, as stream rows ──────────────────────────────
-    //
-    // The chain-0 proof's world (stream_fit.rs): a node's readout is its own map of its
-    // own dial plus the incoming edges' shares of the LOWER nodes' readouts (all pairs
-    // i < j at 0.7 — the gains cascade 0.7, 1.19, 2.023, 3.439, 5.846 by distance); own
-    // maps are (L − 50) / 100; noise σ = 0.01. Every tender keeps its own clock (lengths
-    // 0.15–0.6 s), its dial carries a square-wave murmur of `delta` units around 50 with
-    // its own period (2..6 trials; node 6 sparse). Here the rows are StreamRows in the
-    // group's buffers, exactly what POST /stream receives on the estate.
+    pub const N: usize = 6;
+    pub const NEUTRAL: f64 = 50.0;
+    pub const NOISE: f64 = 0.01;
 
-    const N: usize = 6;
-    const NEUTRAL: f64 = 50.0;
-    const NOISE: f64 = 0.01;
-
-    struct Rng(u64);
+    pub struct Rng(pub u64);
     impl Rng {
-        fn next(&mut self) -> f64 {
+        pub fn next(&mut self) -> f64 {
             self.0 = self
                 .0
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
             ((self.0 >> 11) as f64) / ((1u64 << 53) as f64)
         }
-        fn uniform(&mut self, a: f64, b: f64) -> f64 {
+        pub fn uniform(&mut self, a: f64, b: f64) -> f64 {
             a + (b - a) * self.next()
         }
-        fn gauss(&mut self) -> f64 {
+        pub fn gauss(&mut self) -> f64 {
             let u = self.next().max(1e-12);
             let v = self.next();
             (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
         }
     }
 
-    fn composed_gain(i: usize, j: usize) -> f64 {
-        if i == j {
-            return 1.0;
-        }
-        let mut s = 0.0;
-        for m in j..i {
-            s += 0.7 * composed_gain(m, j);
-        }
-        s
+    /// The world's edges: `strength[i][j]` is the share of node j's readout in node
+    /// i's (edges run lower → higher).
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct World {
+        pub strength: [[f64; N]; N],
     }
 
-    fn readout(dial: &[f64; N], i: usize) -> f64 {
-        let mut r = (dial[i] - NEUTRAL) / 100.0;
-        for j in 0..i {
-            r += 0.7 * readout(dial, j);
+    impl World {
+        pub fn mesh() -> Self {
+            let mut strength = [[0.0; N]; N];
+            for (i, row) in strength.iter_mut().enumerate() {
+                for cell in row.iter_mut().take(i) {
+                    *cell = 0.7;
+                }
+            }
+            Self { strength }
         }
-        r
+
+        /// Invert the edge node-1 → node-6 (cell 4's change).
+        pub fn inverted(self) -> Self {
+            let mut w = self;
+            w.strength[N - 1][0] = -0.7;
+            w
+        }
+
+        /// The readout of node `i` given every dial's current value.
+        pub fn readout(&self, dial: &[f64; N], i: usize) -> f64 {
+            let mut r = (dial[i] - NEUTRAL) / 100.0;
+            for j in 0..i {
+                r += self.strength[i][j] * self.readout(dial, j);
+            }
+            r
+        }
+
+        /// The composed (linear) gain from dial `j` into listener `i`, per unit of
+        /// (L − 50) / 100.
+        pub fn composed_gain(&self, i: usize, j: usize) -> f64 {
+            if i == j {
+                return 1.0;
+            }
+            let mut s = 0.0;
+            for m in j..i {
+                s += self.strength[i][m] * self.composed_gain(m, j);
+            }
+            s
+        }
     }
 
-    fn square(period: u64, k: u64) -> f64 {
+    /// The composed gain of the intact mesh.
+    pub fn composed_gain(i: usize, j: usize) -> f64 {
+        World::mesh().composed_gain(i, j)
+    }
+
+    pub fn square(period: u64, k: u64) -> f64 {
         if k % period < (period / 2).max(1) {
             1.0
         } else {
@@ -663,11 +932,11 @@ mod tests {
         }
     }
 
-    fn tender(i: usize) -> String {
+    pub fn tender(i: usize) -> String {
         format!("tender-{i}")
     }
 
-    fn blank(id: &str) -> StreamRow {
+    pub fn blank(id: &str) -> StreamRow {
         StreamRow {
             group_id: "g".into(),
             tender_id: id.to_string(),
@@ -682,9 +951,15 @@ mod tests {
 
     /// Fly the world into the buffers. `sender_round: Some((push_start, cut, pause_end))`
     /// adds a +10 dial-unit push on tender 1's dial over the push window (the round),
-    /// everything else as the murmur says. Returns the buffers and every tender's last
-    /// trial time.
-    fn fly(delta: f64, until: f64, sender_round: Option<(f64, f64, f64)>) -> (Buffers, Vec<f64>) {
+    /// everything else as the murmur says; `flip_at` inverts the edge node-1 → node-6
+    /// from that time on. Returns the buffers and every tender's last trial time.
+    pub fn fly_world(
+        world: &World,
+        delta: f64,
+        until: f64,
+        sender_round: Option<(f64, f64, f64)>,
+        flip_at: Option<f64>,
+    ) -> (Buffers, Vec<f64>) {
         let mut rng = Rng(0x5eed_1234_5678_9abc);
         let mut events: Vec<(f64, usize, usize)> = Vec::new();
         let mut noise: Vec<Vec<f64>> = (0..N).map(|_| Vec::new()).collect();
@@ -706,9 +981,15 @@ mod tests {
                 TenderBuffer::new(tender(i), usize::MAX, f64::INFINITY),
             );
         }
+        let mut world_now = *world;
         let mut dial = [NEUTRAL; N];
         let mut last = vec![0.0; N];
         for (t, i, k) in events {
+            if let Some(f) = flip_at {
+                if t >= f {
+                    world_now = world.inverted();
+                }
+            }
             let murmur = if i == N - 1 {
                 if k % 9 == 0 {
                     1.0
@@ -725,7 +1006,7 @@ mod tests {
                 }
             }
             dial[i] = d;
-            let reading = readout(&dial, i) + noise[i][k];
+            let reading = world_now.readout(&dial, i) + noise[i][k];
             stream
                 .get_mut(&("g".to_string(), tender(i)))
                 .unwrap()
@@ -741,6 +1022,46 @@ mod tests {
         (stream, last)
     }
 
+    /// The intact mesh, no round.
+    pub fn fly(
+        delta: f64,
+        until: f64,
+        sender_round: Option<(f64, f64, f64)>,
+    ) -> (Buffers, Vec<f64>) {
+        fly_world(&World::mesh(), delta, until, sender_round, None)
+    }
+
+    /// The buffers as they stood at `t_end` on every tender's clock: the rows before
+    /// it, nothing after — an earlier `now` for the alarm's evaluations.
+    pub fn until(stream: &Buffers, t_end: f64) -> Buffers {
+        let mut out = Buffers::new();
+        for ((g, tender), buf) in stream.iter() {
+            let mut b = TenderBuffer::new(tender.clone(), usize::MAX, f64::INFINITY);
+            for r in buf.iter() {
+                if r.t < t_end {
+                    b.push(r.clone());
+                }
+            }
+            out.insert((g.clone(), tender.clone()), b);
+        }
+        out
+    }
+
+    /// A group's tenders in name order.
+    pub fn tenders(stream: &Buffers, group: &str) -> Vec<String> {
+        stream
+            .keys()
+            .filter(|(g, _)| g == group)
+            .map(|(_, t)| t.clone())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bench_world::*;
+    use super::*;
+    use crate::stream_fit::{fit as chain0_fit, h_for_arl0};
     fn rel<'a>(fit: &'a ListenerFit, dial: &str) -> &'a Relationship {
         fit.relationships
             .iter()
@@ -1159,5 +1480,627 @@ mod tests {
             1.0
         )
         .is_none());
+    }
+
+    // ─── The alarm: the CUSUM on the demodulated residual ──────────────────────
+    //
+    // The same world with the edge node-1 → node-6 inverted at a chosen time (cell
+    // 4's change): the composed gain into node 6 from node 1 drops from 5.846 to
+    // 4.446 per (L − 50) / 100 — 0.05846 → 0.04446 per dial unit. With a murmur of
+    // δ = 2 dial units and σ = 0.01 the demodulated shift is 0.028 / 0.01 = 2.8σ.
+
+    const FLIP_OLD: f64 = 5.846 / 100.0;
+    const FLIP_NEW: f64 = 4.4464 / 100.0;
+
+    fn flipped(delta: f64, until: f64, flip_at: f64) -> Buffers {
+        fly_world(&World::mesh(), delta, until, None, Some(flip_at)).0
+    }
+
+    /// The CUSUM state of one (listener, reading) ← (dial, param) in an evaluation.
+    fn cusum_of<'a>(ga: &'a GroupAlarm, dial: &str) -> &'a CusumState {
+        ga.fits
+            .iter()
+            .find(|f| f.reading == "objective_0")
+            .expect("the reading key")
+            .relationships
+            .iter()
+            .find(|r| r.dial_tender == dial && r.dial_param == "param_0")
+            .expect("the relationship")
+            .cusum
+            .as_ref()
+            .expect("a CUSUM runs on a cross relationship that moved")
+    }
+
+    fn rel_state<'a>(ga: &'a GroupAlarm, dial: &str) -> &'a RelationshipAlarm {
+        ga.fits
+            .iter()
+            .find(|f| f.reading == "objective_0")
+            .unwrap()
+            .relationships
+            .iter()
+            .find(|r| r.dial_tender == dial && r.dial_param == "param_0")
+            .unwrap()
+    }
+
+    #[test]
+    fn the_alarm_is_silent_under_no_change_over_a_long_room() {
+        let w = Wants::default();
+        let (full, _) = fly(2.0, 480.0, None);
+        // every four seconds from the first full reference window on: no crossing,
+        // anywhere — the residual of an unchanged world is white through the CUSUM
+        let mut evaluations = 0usize;
+        let mut total_crossings = 0usize;
+        for now in (200..=480).step_by(4) {
+            let stream = until(&full, now as f64);
+            for l in tenders(&stream, "g") {
+                let ga = alarm_group(&stream, "g", &l, None, &w, 1.0).expect("rows");
+                assert!(ga.error.is_none(), "{:?}", ga.error);
+                evaluations += 1;
+                for f in &ga.fits {
+                    for r in &f.relationships {
+                        if let Some(c) = &r.cusum {
+                            assert!(
+                                c.last.is_none(),
+                                "now {now}, {} <- {} crossed at {:?}",
+                                l,
+                                r.dial_tender,
+                                c.last.as_ref().map(|a| a.at)
+                            );
+                            total_crossings += c.crossings;
+                            assert!(
+                                c.fed > 0,
+                                "now {now}: {} <- {} fed nothing",
+                                l,
+                                r.dial_tender
+                            );
+                            assert_eq!(c.s_pos, 0.0);
+                            assert_eq!(c.s_neg, 0.0);
+                        }
+                    }
+                }
+                assert!(crossings(&ga).is_empty());
+            }
+        }
+        assert!(evaluations > 300, "{evaluations} evaluations");
+        assert_eq!(total_crossings, 0);
+    }
+
+    #[test]
+    fn an_inverted_edge_alarms_within_the_notice_window_on_the_right_relationship_only() {
+        let w = Wants::default();
+        let stream = until(&flipped(2.0, 456.0, 420.0), 450.0);
+        let listener = tender(N - 1);
+        let ga = alarm_group(&stream, "g", &listener, None, &w, 1.0).expect("rows");
+        assert!(ga.error.is_none(), "{:?}", ga.error);
+        // the windows: the detection window is X wide through the last row; the
+        // reference is the W before it — the fit the residual is measured against
+        let now = stream
+            .get(&("g".to_string(), listener.clone()))
+            .unwrap()
+            .last()
+            .unwrap()
+            .t;
+        assert!(now > 449.0 && now <= 450.0, "last row {now}");
+        let d = w.notice_within_secs;
+        let win = w.max_window_secs;
+        assert!((ga.detection.0 - (now - d)).abs() < 1e-9);
+        assert!((ga.detection.1 - now).abs() < 1e-9);
+        assert!((ga.reference.1 - (now - d)).abs() < 1e-9);
+        assert!((ga.reference.0 - (now - d - win)).abs() < 1e-9);
+        assert_eq!(
+            ga.reference.1, ga.detection.0,
+            "the reference ends where the detection begins"
+        );
+
+        // the flipped relationship: a downward crossing within X of the flip
+        let c = cusum_of(&ga, &tender(0));
+        let a = c.last.as_ref().expect("the inverted edge alarms");
+        assert_eq!(a.listener, listener);
+        assert_eq!(a.reading, "objective_0");
+        assert_eq!(a.dial_tender, tender(0));
+        assert_eq!(a.dial_param, "param_0");
+        assert_eq!(
+            a.direction,
+            Direction::Down,
+            "the inverted edge lowers the share"
+        );
+        assert!(a.at >= 420.0, "no alarm before the change: {:?}", a.at);
+        assert!(
+            a.at - 420.0 <= 30.0,
+            "noticed within X: {} s after the flip",
+            a.at - 420.0
+        );
+        assert!(
+            a.since >= 420.0 - 2.0 && a.since <= a.at,
+            "the run began at the change: {:?}",
+            a.since
+        );
+        assert!(a.dz < -1.5, "the demodulated shift {:+.2}σ", a.dz);
+        assert!(a.dz > -4.0, "the demodulated shift {:+.2}σ", a.dz);
+        assert!(a.crossings >= 1);
+        assert!(a.fed >= 50, "{} samples fed over 30 s at ~2.7/s", a.fed);
+        // the reference gain is the OLD truth within its bar; the run's gain is the NEW
+        assert!(a.bar.is_finite() && a.bar > 0.0);
+        assert!(
+            (a.gain_old - FLIP_OLD).abs() <= 4.0 * a.bar,
+            "gain_old {:.5} ± {:.5} vs {FLIP_OLD:.5}",
+            a.gain_old,
+            a.bar
+        );
+        assert!(
+            (a.gain_new - FLIP_NEW).abs() < 0.15 * FLIP_NEW,
+            "gain_new {:.5} vs {FLIP_NEW:.5}",
+            a.gain_new
+        );
+        assert!(
+            (a.sigma_long - NOISE).abs() < 0.3 * NOISE,
+            "σ_long {}",
+            a.sigma_long
+        );
+        assert!(
+            (a.center - NEUTRAL).abs() < 0.5,
+            "the dial's center {}",
+            a.center
+        );
+        assert!(
+            (a.excursion - 2.0).abs() < 0.5,
+            "the murmur's amplitude {}",
+            a.excursion
+        );
+        assert!(a.run_samples >= 50);
+        // the parameters are the reference fit's own derivation
+        let p = ga.params.expect("params");
+        assert_eq!(p.k, 1.0);
+        assert!(p.h > 4.0 && p.h < 9.0, "h {}", p.h);
+        assert_eq!(c.k, p.k);
+        assert_eq!(c.h, p.h);
+
+        // every other relationship on this listener is silent, and the own dial
+        // has no CUSUM — the budget counts the cross relationships
+        for j in 1..N - 1 {
+            let other = cusum_of(&ga, &tender(j));
+            assert!(other.last.is_none(), "dial {j} crossed: {:?}", other.last);
+            assert_eq!(other.crossings, 0);
+        }
+        let own = rel_state(&ga, &tender(N - 1));
+        assert!(own.cusum.is_none());
+        assert!(own.why.as_deref().unwrap().contains("own"));
+
+        // the inversion changes only node 6 ← node 1: no other listener alarms on
+        // dial 1, and nobody alarms on any other dial
+        for l in 0..N - 1 {
+            let ga = alarm_group(&stream, "g", &tender(l), None, &w, 1.0).expect("rows");
+            assert!(
+                crossings(&ga).is_empty(),
+                "listener {l}: {:?}",
+                crossings(&ga)
+            );
+        }
+        let dial_alarms = alarms_for_dial(&stream, "g", &tender(0), "param_0", &w, 1.0);
+        assert_eq!(dial_alarms.len(), 1, "{:?}", dial_alarms);
+        assert_eq!(dial_alarms[0].listener, listener);
+        assert!(alarms_for_dial(&stream, "g", &tender(3), "param_0", &w, 1.0).is_empty());
+        // the same crossing from both doors
+        assert_eq!(dial_alarms[0], c.last.clone().unwrap());
+
+        // sharper every second: a later evaluation sees a longer run and a closer gain
+        let later = until(&flipped(2.0, 456.0, 420.0), 455.0);
+        let ga2 = alarm_group(&later, "g", &tender(N - 1), None, &w, 1.0).unwrap();
+        let a2 = cusum_of(&ga2, &tender(0)).last.clone().unwrap();
+        assert!(a2.run_samples >= a.run_samples);
+        assert!(
+            (a2.gain_new - FLIP_NEW).abs() < 0.08 * FLIP_NEW,
+            "{:.5}",
+            a2.gain_new
+        );
+        assert_eq!(a2.direction, Direction::Down);
+    }
+
+    #[test]
+    fn the_reference_window_is_what_decides_whether_a_change_still_shows() {
+        let w = Wants::default();
+        // a change the reference window has fully absorbed (at 300, read at 450):
+        // the detection window is white — the map has re-estimated, nothing shows
+        let old = until(&flipped(2.0, 456.0, 300.0), 450.0);
+        let ga = alarm_group(&old, "g", &tender(N - 1), None, &w, 1.0).unwrap();
+        let c = cusum_of(&ga, &tender(0));
+        assert!(c.last.is_none(), "{:?}", c.last);
+        assert!((c.fed as f64) > 50.0);
+        assert!((c.last.is_none()));
+
+        // a change inside the reference window (at 400: a third of it): the
+        // detection rows still carry two thirds of the shift — the map has not
+        // caught up, the alarm stands, downward
+        let partly = until(&flipped(2.0, 456.0, 400.0), 450.0);
+        let ga = alarm_group(&partly, "g", &tender(N - 1), None, &w, 1.0).unwrap();
+        let a = cusum_of(&ga, &tender(0)).last.clone().expect("still shows");
+        assert_eq!(a.direction, Direction::Down);
+        assert!(a.at < 450.0);
+        assert!(
+            a.gain_old < FLIP_OLD && a.gain_old > FLIP_NEW,
+            "the reference is a compromise: {:.5}",
+            a.gain_old
+        );
+
+        // a change ten seconds before the read: a short run, still inside X
+        let late = until(&flipped(2.0, 456.0, 440.0), 450.0);
+        let ga = alarm_group(&late, "g", &tender(N - 1), None, &w, 1.0).unwrap();
+        let a = cusum_of(&ga, &tender(0))
+            .last
+            .clone()
+            .expect("a fresh change shows");
+        assert!(a.at >= 440.0 && a.at <= 445.0, "{:?}", a.at);
+        assert!(
+            a.run_samples >= 3 && a.run_samples <= 30,
+            "{} run samples",
+            a.run_samples
+        );
+    }
+
+    #[test]
+    fn the_demodulation_skips_a_dial_at_its_center_and_feeds_a_moving_one() {
+        let w = Wants::default();
+        let (mut full, _) = fly(2.0, 456.0, None);
+        // tender 4's dial sits exactly at its center over the last 30 s: the
+        // relationship is still a column (it moved in the reference window), but
+        // the detection window feeds nothing and skips everything
+        {
+            let buf = full.get_mut(&("g".to_string(), tender(3))).unwrap();
+            let rows: Vec<StreamRow> = buf.window(0.0, f64::INFINITY);
+            *buf = TenderBuffer::new(tender(3), usize::MAX, f64::INFINITY);
+            for mut r in rows {
+                if r.t >= 426.0 {
+                    r.dials.insert("param_0".to_string(), NEUTRAL);
+                }
+                buf.push(r);
+            }
+        }
+        let stream = until(&full, 456.0);
+        let ga = alarm_group(&stream, "g", &tender(N - 1), None, &w, 1.0).unwrap();
+        let c = cusum_of(&ga, &tender(3));
+        assert_eq!(c.fed, 0, "a dial at its center carries no information");
+        assert!(c.skipped >= 60, "{} rows skipped", c.skipped);
+        assert!(c.last.is_none());
+        assert!((c.s_pos, c.s_neg) == (0.0, 0.0));
+        // the others are fed: the square waves wholly, the sparse dial on its moves
+        for j in [0, 1, 2, 4] {
+            let c = cusum_of(&ga, &tender(j));
+            assert!(c.skipped <= 2, "dial {j} skipped {}", c.skipped);
+            assert!(c.fed >= 70, "dial {j} fed {}", c.fed);
+        }
+        let ga4 = alarm_group(&stream, "g", &tender(4), None, &w, 1.0).unwrap();
+        let sparse = cusum_of(&ga4, &tender(5));
+        assert!(
+            sparse.skipped > sparse.fed,
+            "the sparse dial is at its center eight trials in nine: fed {} skipped {}",
+            sparse.fed,
+            sparse.skipped
+        );
+        assert!(sparse.fed > 0, "its moves are fed");
+        assert!(crossings(&ga).is_empty());
+    }
+
+    #[test]
+    fn a_dial_that_never_moved_has_no_cusum_and_says_so() {
+        let w = Wants::default();
+        let (mut full, _) = fly(2.0, 456.0, None);
+        let still = full.get_mut(&("g".to_string(), tender(3))).unwrap();
+        let rows: Vec<StreamRow> = still
+            .window(0.0, f64::INFINITY)
+            .into_iter()
+            .map(|mut r| {
+                r.dials.insert("param_0".to_string(), NEUTRAL);
+                r
+            })
+            .collect();
+        *still = TenderBuffer::new(tender(3), usize::MAX, f64::INFINITY);
+        for r in rows {
+            still.push(r);
+        }
+        let stream = until(&full, 456.0);
+        let ga = alarm_group(&stream, "g", &tender(N - 1), None, &w, 1.0).unwrap();
+        let r = rel_state(&ga, &tender(3));
+        assert!(r.cusum.is_none());
+        assert!(r.why.as_deref().unwrap().contains("still"), "{:?}", r.why);
+        assert!(
+            rel_state(&ga, &tender(0)).cusum.is_some(),
+            "a moving dial keeps its CUSUM"
+        );
+    }
+
+    #[test]
+    fn a_listener_without_a_reference_window_reports_it_and_guesses_nothing() {
+        let w = Wants::default();
+        let (full, _) = fly(2.0, 456.0, None);
+        // the listener's rows begin inside what would be the reference window
+        let mut stream = until(&full, 456.0);
+        let buf = stream.get_mut(&("g".to_string(), tender(N - 1))).unwrap();
+        let rows: Vec<StreamRow> = buf.window(430.0, f64::INFINITY);
+        *buf = TenderBuffer::new(tender(N - 1), usize::MAX, f64::INFINITY);
+        for r in rows {
+            buf.push(r);
+        }
+        let ga = alarm_group(&stream, "g", &tender(N - 1), None, &w, 1.0).expect("rows exist");
+        assert!(ga.error.is_some(), "{:?}", ga.error);
+        assert!(
+            ga.error.as_deref().unwrap().contains("reference"),
+            "{:?}",
+            ga.error
+        );
+        assert!(ga.fits.is_empty());
+        assert!(crossings(&ga).is_empty());
+        assert!(alarm_group(&stream, "g", "nobody", None, &w, 1.0).is_none());
+    }
+
+    #[test]
+    fn the_reading_filter_selects_the_key_the_cusum_runs_on() {
+        let w = Wants::default();
+        let stream = until(&flipped(2.0, 456.0, 420.0), 450.0);
+        let ga = alarm_group(&stream, "g", &tender(N - 1), Some("objective_0"), &w, 1.0).unwrap();
+        assert_eq!(ga.fits.len(), 1);
+        assert_eq!(crossings(&ga).len(), 1);
+        let none = alarm_group(&stream, "g", &tender(N - 1), Some("objective_9"), &w, 1.0).unwrap();
+        assert!(none.fits.is_empty());
+        assert!(crossings(&none).is_empty());
+    }
+
+    #[test]
+    fn the_alarm_line_names_the_relationship_the_move_and_the_gains() {
+        let w = Wants::default();
+        let stream = until(&flipped(2.0, 456.0, 420.0), 450.0);
+        let ga = alarm_group(&stream, "g", &tender(N - 1), None, &w, 1.0).unwrap();
+        let a = crossings(&ga).remove(0);
+        let line = alarm_line(&a);
+        assert!(
+            line.starts_with("RESIDUAL ALARM: tender-5/objective_0 <- tender-0/param_0 moved "),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!(
+                "moved {:.2}sigma (gain {:.5} -> {:.5} ± {:.5})",
+                a.dz, a.gain_old, a.gain_new, a.bar
+            )),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!("at {:.1} since {:.1}", a.at, a.since)),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!("{} samples", a.run_samples)),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!("fed {} skipped {}", a.fed, a.skipped)),
+            "{line}"
+        );
+        assert!(line.contains("down"), "{line}");
+        assert!(line.contains("crossings"), "{line}");
+        // the whole line, once, for the eye
+        eprintln!("{line}");
+    }
+
+    #[test]
+    fn the_aimed_levels_are_the_rest_and_its_two_sides_at_the_loudest_known_amplitude() {
+        let w = Wants::default();
+        let stream = until(&flipped(2.0, 456.0, 420.0), 450.0);
+        let ga = alarm_group(&stream, "g", &tender(N - 1), None, &w, 1.0).unwrap();
+        let a = crossings(&ga).remove(0);
+        // the caller knows the held value and the walked levels
+        let v = aimed(&a, Some(50.0), Some(25.0));
+        assert_eq!(v["dial"], "param_0");
+        assert_eq!(v["levels"], serde_json::json!([25.0, 50.0, 75.0]));
+        let reason = v["reason"].as_str().unwrap();
+        assert!(reason.starts_with("RESIDUAL ALARM"), "{reason}");
+        assert!(
+            reason.contains("tender-5") && reason.contains("tender-0"),
+            "{reason}"
+        );
+        assert_eq!(v["alarm"]["listener"], "tender-5");
+        assert_eq!(v["alarm"]["direction"], "down");
+        // nothing else known: the alarm's own center and excursion
+        let fallback = aimed(&a, None, None);
+        let levels = fallback["levels"].as_array().unwrap();
+        assert_eq!(levels.len(), 3);
+        assert!((levels[1].as_f64().unwrap() - a.center).abs() < 1e-9);
+        assert!(
+            (levels[2].as_f64().unwrap() - levels[0].as_f64().unwrap() - 2.0 * a.excursion).abs()
+                < 1e-9
+        );
+        // the rest alone known: the amplitude still the alarm's
+        let half = aimed(&a, Some(50.0), None);
+        assert_eq!(
+            half["levels"],
+            serde_json::json!([(50.0 - a.excursion), 50.0, (50.0 + a.excursion)])
+        );
+        // no amplitude at all: the alarm stands, the levels are empty and say so
+        let mute = Alarm {
+            excursion: 0.0,
+            ..a.clone()
+        };
+        let none = aimed(&mute, Some(50.0), Some(0.0));
+        assert_eq!(none["levels"], serde_json::json!([]));
+        assert!(
+            none["reason"].as_str().unwrap().contains("no amplitude"),
+            "{}",
+            none["reason"]
+        );
+    }
+
+    #[test]
+    fn the_view_carries_the_cusum_state_per_relationship_and_the_two_windows() {
+        let w = Wants::default();
+        let stream = until(&flipped(2.0, 456.0, 420.0), 450.0);
+        let (v, ga) = view_with_alarms(&stream, "g", &tender(N - 1), None, &w, 1.0);
+        let ga = ga.expect("rows");
+        // PR 1's view is intact
+        assert_eq!(v["tender"], "tender-5");
+        assert_eq!(v["count"].as_u64(), Some(6));
+        assert_eq!(v["params"]["k"].as_f64(), Some(1.0));
+        let fits = v["fits"].as_array().unwrap();
+        assert_eq!(fits.len(), 1);
+        let rels = fits[0]["relationships"].as_array().unwrap();
+        assert_eq!(rels.len(), 6);
+        // the alarm's windows beside it
+        let alarm = &v["alarm"];
+        assert_eq!(alarm["detection"], serde_json::json!(ga.detection));
+        assert_eq!(alarm["reference"], serde_json::json!(ga.reference));
+        assert_eq!(alarm["hold_secs"].as_f64(), Some(hold_secs(&w)));
+        assert_eq!(alarm["h"].as_f64(), Some(ga.params.unwrap().h));
+        // every cross relationship that moved carries its CUSUM; the own one says why not
+        let r0 = rels
+            .iter()
+            .find(|r| r["dial_tender"] == "tender-0")
+            .unwrap();
+        let c = &r0["cusum"];
+        assert_eq!(c["k"].as_f64(), Some(1.0));
+        assert!(c["h"].as_f64().unwrap() > 4.0);
+        assert_eq!(c["window"], serde_json::json!(ga.detection));
+        assert!(c["last"]["direction"].as_str() == Some("down"));
+        assert!(c["last"]["at"].as_f64().unwrap() >= 420.0);
+        assert_eq!(c["last"]["listener"], "tender-5");
+        for j in 1..5 {
+            let r = rels
+                .iter()
+                .find(|r| r["dial_tender"] == format!("tender-{j}"))
+                .unwrap();
+            assert!(r["cusum"]["last"].is_null(), "{j}");
+            assert!(r["cusum"]["fed"].as_u64().unwrap() > 0);
+        }
+        let own = rels
+            .iter()
+            .find(|r| r["dial_tender"] == "tender-5")
+            .unwrap();
+        assert!(own["cusum"].is_null());
+        assert!(own["why"].as_str().unwrap().contains("own"));
+        // the reading filter flows through
+        let (none, _) =
+            view_with_alarms(&stream, "g", &tender(N - 1), Some("objective_9"), &w, 1.0);
+        assert!(none["fits"].as_array().unwrap().is_empty());
+        // no rows: PR 1's empty view, no alarm
+        let (empty, ga) = view_with_alarms(&stream, "g", "nobody", None, &w, 1.0);
+        assert_eq!(empty["count"].as_u64(), Some(0));
+        assert!(ga.is_none());
+        assert!(empty["alarm"].is_null());
+    }
+
+    #[test]
+    fn the_latch_speaks_an_episode_once_holds_it_and_hears_a_reversal_or_a_lapse() {
+        let w = Wants::default();
+        let hold = hold_secs(&w);
+        assert_eq!(hold, 90.0);
+        let stream = until(&flipped(2.0, 456.0, 420.0), 450.0);
+        let found = alarms_for_dial(&stream, "g", &tender(0), "param_0", &w, 1.0);
+        assert_eq!(found.len(), 1);
+        let mut latch = AlarmLatch::new();
+        assert!(latch.is_empty());
+
+        // the first evaluation speaks it
+        let fresh = latch.observe(found.clone(), hold, 1_000.0);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].latched_at, 1_000.0);
+        assert_eq!(latch.len(), 1);
+        let active = latch.active_for_dial("g", &tender(0), "param_0", 1_001.0, hold);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].at, found[0].at);
+        assert_eq!(
+            latch
+                .active_for_listener("g", &tender(N - 1), 1_001.0, hold)
+                .len(),
+            1
+        );
+        assert!(latch
+            .active_for_dial("g", &tender(3), "param_0", 1_001.0, hold)
+            .is_empty());
+        assert!(latch
+            .active_for_listener("g", &tender(0), 1_001.0, hold)
+            .is_empty());
+
+        // the same episode seen again (the run sharper, the crossing later) is not
+        // spoken again, and keeps its first latched_at
+        let later = alarms_for_dial(
+            &until(&flipped(2.0, 456.0, 420.0), 455.0),
+            "g",
+            &tender(0),
+            "param_0",
+            &w,
+            1.0,
+        );
+        assert_eq!(later.len(), 1);
+        assert!(later[0].at >= found[0].at);
+        let fresh = latch.observe(later.clone(), hold, 1_005.0);
+        assert!(fresh.is_empty(), "{:?}", fresh);
+        assert_eq!(latch.len(), 1);
+        let held = &latch.active_for_dial("g", &tender(0), "param_0", 1_005.0, hold)[0];
+        assert_eq!(held.latched_at, 1_000.0);
+        assert_eq!(
+            held.run_samples, later[0].run_samples,
+            "the sharper numbers are taken"
+        );
+
+        // nothing found for a while: still held inside the hold, gone after it
+        assert!(latch.observe(Vec::new(), hold, 1_050.0).is_empty());
+        assert_eq!(
+            latch
+                .active_for_dial("g", &tender(0), "param_0", 1_089.0, hold)
+                .len(),
+            1
+        );
+        assert!(latch
+            .active_for_dial("g", &tender(0), "param_0", 1_090.0 + 1.0, hold)
+            .is_empty());
+        // the next observation after the lapse speaks again — a new episode
+        let again = latch.observe(later.clone(), hold, 1_100.0);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].latched_at, 1_100.0);
+
+        // a reversal inside the hold is its own episode
+        let mut up = later[0].clone();
+        up.direction = Direction::Up;
+        up.at += 1.0;
+        let fresh = latch.observe(vec![up], hold, 1_105.0);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].direction, Direction::Up);
+
+        // two listeners on one dial are two episodes; the newest crossing first
+        let mut other = later[0].clone();
+        other.listener = tender(4);
+        other.at += 5.0;
+        let fresh = latch.observe(vec![other], hold, 1_106.0);
+        assert_eq!(fresh.len(), 1);
+        let active = latch.active_for_dial("g", &tender(0), "param_0", 1_106.0, hold);
+        assert_eq!(active.len(), 3);
+        assert_eq!(active[0].listener, tender(4), "the newest crossing first");
+        // observe expires what the hold released
+        let fresh = latch.observe(Vec::new(), hold, 1_400.0);
+        assert!(fresh.is_empty());
+        assert_eq!(latch.len(), 0, "every entry is past its hold");
+        assert!(latch
+            .active_for_dial("g", &tender(0), "param_0", 1_400.0, hold)
+            .is_empty());
+    }
+
+    #[test]
+    fn the_latch_keeps_the_reversal_as_its_own_entry() {
+        // (the reversal occupies the key of its direction; the original stands)
+        let w = Wants::default();
+        let hold = hold_secs(&w);
+        let stream = until(&flipped(2.0, 456.0, 420.0), 450.0);
+        let found = alarms_for_dial(&stream, "g", &tender(0), "param_0", &w, 1.0);
+        let mut latch = AlarmLatch::new();
+        latch.observe(found.clone(), hold, 0.0);
+        let mut up = found[0].clone();
+        up.direction = Direction::Up;
+        latch.observe(vec![up], hold, 1.0);
+        let active = latch.active_for_dial("g", &tender(0), "param_0", 2.0, hold);
+        let dirs: Vec<&str> = active
+            .iter()
+            .map(|a| match a.direction {
+                Direction::Up => "up",
+                Direction::Down => "down",
+            })
+            .collect();
+        assert_eq!(dirs, vec!["up", "down"], "both stand, the newest first");
+        assert_eq!(latch.len(), 2);
     }
 }
