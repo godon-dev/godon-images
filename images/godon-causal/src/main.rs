@@ -533,7 +533,7 @@ async fn get_fit(
     let group = params
         .group
         .unwrap_or_else(|| connectome_store::DEFAULT_GROUP.to_string());
-    let (mut v, ga) = {
+    let mut v = {
         let stream = state.stream.read().await;
         live_fit::view_with_alarms(
             &stream,
@@ -543,16 +543,13 @@ async fn get_fit(
             &wants,
             k,
         )
+        .0
     };
-    // The alarm (keeping chain 2): the crossings this read found are latched — a new
-    // episode speaks once — and the episodes that stand ride the view.
-    let found = ga.map(|g| live_fit::crossings(&g)).unwrap_or_default();
+    // The alarm (keeping chain 2): this view reads the latch — the walk view, polled
+    // by every tender at every idle trial, is the door that latches and speaks, under
+    // the ruled wants; a read with ad-hoc wants never rewrites a held episode.
     let hold = live_fit::hold_secs(&wants);
     let now = wall_now();
-    let fresh = state.alarms.write().await.observe(found, hold, now);
-    for a in &fresh {
-        info!("{}", live_fit::alarm_line(a));
-    }
     let active = state
         .alarms
         .read()
@@ -4457,7 +4454,8 @@ async fn walk_view(
     let entries = state.curves.read().await.snapshot();
     let group = params.group.unwrap_or_else(|| "default".to_string());
     // The alarm (keeping chain 2): every listener's crossings on this dial are
-    // latched — a new episode speaks once — and while one stands the page carries
+    // latched under the ruled wants — a new episode speaks once — and while one
+    // stands the page carries
     // the aimed levels: the held value and the loudest level this dial's curves
     // walked, else the alarm's own center and excursion. It outranks the rota.
     let wants = live_fit::Wants::default();
@@ -5861,6 +5859,9 @@ mod alarm_tests {
     #[tokio::test]
     async fn the_fit_view_carries_the_cusum_state_and_the_latched_alarm() {
         let state = seeded().await;
+        // the walk view is the latch's door: read once, the episode is held
+        let _ = walk_view(State(state.clone()), Path(tender(0)), walk_query("g")).await;
+        assert_eq!(state.alarms.read().await.len(), 1);
         let v = get_fit(State(state.clone()), Path(tender(N - 1)), fit_query("g"))
             .await
             .unwrap()
@@ -5881,13 +5882,38 @@ mod alarm_tests {
         assert!(alarms[0]["latched_at"].as_f64().unwrap() > 0.0);
         assert_eq!(state.alarms.read().await.len(), 1);
 
-        // read again: the same episode, held — never a second
+        // the fit view never latches: its own findings leave the latch exactly as
+        // the walk view left it — and a read with ad-hoc wants rewrites nothing held
+        let before = state.alarms.read().await.len();
         let again = get_fit(State(state.clone()), Path(tender(N - 1)), fit_query("g"))
             .await
             .unwrap()
             .0;
         assert_eq!(again["alarms"].as_array().unwrap().len(), 1);
-        assert_eq!(state.alarms.read().await.len(), 1);
+        assert_eq!(state.alarms.read().await.len(), before);
+        let _ = get_fit(
+            State(state.clone()),
+            Path(tender(N - 1)),
+            Query(FitViewParams {
+                notice_within_secs: Some(5.0),
+                ..fit_query("g").0
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let held =
+            state
+                .alarms
+                .read()
+                .await
+                .active_for_listener("g", &tender(N - 1), wall_now(), 90.0);
+        assert_eq!(held.len(), 1);
+        assert_eq!(
+            held[0].at,
+            v["alarms"][0]["at"].as_f64().unwrap(),
+            "the held episode keeps the numbers the walk view latched"
+        );
 
         // a listener nobody alarmed: the state is there, the latch is empty for it
         let quiet = get_fit(State(state.clone()), Path(tender(2)), fit_query("g"))
