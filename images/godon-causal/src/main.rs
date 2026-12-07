@@ -503,10 +503,12 @@ struct FitViewParams {
     k: Option<f64>,
 }
 
-/// The un-mixing on the live stream (keeping chain 2, the fit): one listener's
-/// readings against every dial in its group over the last window — the gains with
-/// their bars, the residual's scatter short and long, the parameters in force derived
-/// from the wants. Read-only on the buffers; nothing here moves a dial.
+/// The un-mixing on the live stream (keeping chain 2, the fit and its alarm): one
+/// listener's readings against every dial in its group over the last window — the
+/// gains with their bars, the residual's scatter short and long, the parameters in
+/// force derived from the wants — and, per relationship, the CUSUM's state on the
+/// demodulated residual against the reference fit, with the episodes that stand under
+/// `alarms`. Read-only on the buffers; nothing here moves a dial.
 async fn get_fit(
     State(state): State<Arc<AppState>>,
     Path(tender_id): Path<String>,
@@ -531,15 +533,41 @@ async fn get_fit(
     let group = params
         .group
         .unwrap_or_else(|| connectome_store::DEFAULT_GROUP.to_string());
-    let stream = state.stream.read().await;
-    Ok(Json(live_fit::view(
-        &stream,
-        &group,
-        &tender_id,
-        params.reading.as_deref(),
-        &wants,
-        k,
-    )))
+    let (mut v, ga) = {
+        let stream = state.stream.read().await;
+        live_fit::view_with_alarms(
+            &stream,
+            &group,
+            &tender_id,
+            params.reading.as_deref(),
+            &wants,
+            k,
+        )
+    };
+    // The alarm (keeping chain 2): the crossings this read found are latched — a new
+    // episode speaks once — and the episodes that stand ride the view.
+    let found = ga.map(|g| live_fit::crossings(&g)).unwrap_or_default();
+    let hold = live_fit::hold_secs(&wants);
+    let now = wall_now();
+    let fresh = state.alarms.write().await.observe(found, hold, now);
+    for a in &fresh {
+        info!("{}", live_fit::alarm_line(a));
+    }
+    let active = state
+        .alarms
+        .read()
+        .await
+        .active_for_listener(&group, &tender_id, now, hold);
+    v["alarms"] = serde_json::json!(active);
+    Ok(Json(v))
+}
+
+/// The engine's wall clock, seconds since the epoch — what the latch's hold counts.
+fn wall_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
@@ -4261,7 +4289,8 @@ struct WalkViewParams {
 
 /// The notebook page for one sender's param: every banked curve with
 /// levels, gaps (each carrying its own bars_sum), convergence — plus the
-/// persisted refinement level. The walker is a pure function of this.
+/// persisted refinement level, and `aimed` while a residual alarm on this
+/// dial stands. The walker is a pure function of this.
 // ─── Ambience duty (rung 5): the map names its local-ground debt ────
 
 #[derive(serde::Deserialize)]
@@ -4427,6 +4456,56 @@ async fn walk_view(
 ) -> Json<serde_json::Value> {
     let entries = state.curves.read().await.snapshot();
     let group = params.group.unwrap_or_else(|| "default".to_string());
+    // The alarm (keeping chain 2): every listener's crossings on this dial are
+    // latched — a new episode speaks once — and while one stands the page carries
+    // the aimed levels: the held value and the loudest level this dial's curves
+    // walked, else the alarm's own center and excursion. It outranks the rota.
+    let wants = live_fit::Wants::default();
+    let hold = live_fit::hold_secs(&wants);
+    let found = {
+        let stream = state.stream.read().await;
+        live_fit::alarms_for_dial(
+            &stream,
+            &group,
+            &sender_id,
+            &params.param,
+            &wants,
+            live_fit::K_DEFAULT,
+        )
+    };
+    let now = wall_now();
+    let fresh = state.alarms.write().await.observe(found, hold, now);
+    for a in &fresh {
+        info!("{}", live_fit::alarm_line(a));
+    }
+    let active =
+        state
+            .alarms
+            .read()
+            .await
+            .active_for_dial(&group, &sender_id, &params.param, now, hold);
+    let aimed = match active.first() {
+        Some(a) => {
+            let standing = state.reader.read_standing_params(&group).await.ok();
+            let rest = standing
+                .as_ref()
+                .and_then(|s| s.get(&sender_id))
+                .and_then(|v| v.get(&params.param))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .or(Some(a.center));
+            let loudest = rest.and_then(|rest| {
+                entries
+                    .iter()
+                    .filter(|e| e.sender_id == sender_id && e.param == params.param)
+                    .flat_map(|e| e.state.points.iter().map(|(l, _, _)| (l - rest).abs()))
+                    .reduce(f64::max)
+                    .filter(|x| x.is_finite() && *x > 0.0)
+            });
+            Some(live_fit::aimed(a, rest, loudest))
+        }
+        None => None,
+    };
     let mut refinement_level = 0u32;
     if let Ok(client) = state.reader.connect_archive().await {
         match state.ensure_walker_state(&client).await {
@@ -4446,7 +4525,7 @@ async fn walk_view(
         &params.param,
         refinement_level,
         &entries,
-        None,
+        aimed.as_ref(),
     ))
 }
 

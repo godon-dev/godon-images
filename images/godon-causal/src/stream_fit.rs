@@ -426,6 +426,12 @@ impl Cusum {
         }
     }
 
+    /// The two sums as they stand — a replay's change-point estimate reads them
+    /// (a run begins where its side's sum last stood at zero).
+    pub fn sums(&self) -> (f64, f64) {
+        (self.s_pos, self.s_neg)
+    }
+
     pub fn update(&mut self, z: f64) -> Option<Drift> {
         self.s_pos = (self.s_pos + z - self.k).max(0.0);
         self.s_neg = (self.s_neg + z + self.k).min(0.0);
