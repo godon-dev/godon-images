@@ -666,13 +666,14 @@ pub fn consistency(
 // and its own n_eff. The σ_long/σ_short ratio is the Regime finding,
 // report-only — it holds nothing.
 //
-// Known limits, by design: (1) a gain change INSIDE a noise jump is held with
-// everything else — the map still re-estimates, that edge's alarm is lost for the
-// episode; (2) the hold needs the fed rows to see the new noise — secs_x2, about
-// 10 s at ~2.7 rows/s for a ×2 jump; (3) a jump that never clears the scatter bar
-// rides the unit un-held; (4) a sparse murmur pays about 1.3× the false-alarm
-// budget the ARL formula sizes (its increments' variance is 1 + k²·E[w²]) — the
-// soak room measures it; h is never bent.
+// Known limits, by design: (1) inside a noise jump only a move whose mean share
+// is BELOW the mean-share bar is held with the rest — the map still re-estimates,
+// that edge's alarm is lost for the episode; a move past the bar alarms through
+// the jump, its dz inflated by the stale unit until the unit follows; (2) the
+// hold needs the fed rows to see the new noise — secs_x2, about 10 s at ~2.7
+// rows/s for a ×2 jump; (3) a jump that never clears the scatter bar rides the
+// unit un-held; (4) a concentrated window pays more false-alarm budget than the
+// ARL formula sizes — the soak room measures it; h is never bent.
 //
 // The reference window ends where the detection window begins, so the pre-change
 // samples inside the detection window are scored against a clean map and never
@@ -2897,14 +2898,13 @@ mod tests {
     }
 
     #[test]
-    fn a_true_move_inside_a_noise_jump_is_held_with_the_rest() {
+    fn a_true_move_inside_a_noise_jump_alarms_while_the_rest_is_held() {
         let w = Wants::default();
-        // Known limit 1 of the gate, as a check: the flip rides inside the noise
-        // jump — the noise moved on every relationship, the hold lasts while the
-        // input is unwhite, and that edge's alarm is lost for the episode (the map
-        // still re-estimates). With the noise this loud, only the hold is asserted:
-        // the mean share of the flipped relationship's own input is not the point
-        // here.
+        // The flip rides inside the noise jump: the moved relationship's mean
+        // share clears the mean-share bar, so the gate does NOT hold it — a move
+        // past the bar is a dial, not noise — and it alarms Down within X, its dz
+        // inflated by the stale unit until the unit follows. Every other
+        // relationship's mean stayed at zero: held.
         let (full, _) = fly_world_noise(
             &World::mesh(),
             2.0,
@@ -2918,18 +2918,49 @@ mod tests {
         let listener = tender(N - 1);
         let ga = alarm_group(&stream, "g", &listener, None, &w, 1.0).unwrap();
         assert!(ga.error.is_none(), "{:?}", ga.error);
+        let moved = cusum_of(&ga, &tender(0));
+        assert!(
+            !moved.gate.held,
+            "the moved edge is a dial: {:?}",
+            moved.gate
+        );
+        assert!(
+            moved.gate.mean_share.abs() > moved.gate.mean_share_bar,
+            "the share must clear the bar: {:?}",
+            moved.gate
+        );
+        let a = moved
+            .last
+            .as_ref()
+            .expect("the moved edge alarms inside the jump");
+        assert_eq!(a.direction, Direction::Down);
+        assert!(
+            a.at >= 420.0 && a.at - 420.0 <= w.notice_within_secs,
+            "noticed within X: {:?}",
+            a.at
+        );
         for f in &ga.fits {
             for r in &f.relationships {
+                if r.dial_tender == tender(0) {
+                    continue;
+                }
                 if let Some(c) = &r.cusum {
-                    assert!(c.gate.held, "{}/{}: {:?}", r.dial_tender, f.reading, c.gate);
-                    // the held CUSUM is computed as usual — the hold withholds the
-                    // report, not the arithmetic; the reported level is asserted
-                    // below
+                    assert!(
+                        c.gate.held,
+                        "{}/{} unmoved yet unheld: {:?}",
+                        r.dial_tender, f.reading, c.gate
+                    );
                 }
             }
         }
-        assert!(crossings(&ga).is_empty());
-        assert!(alarms_for_dial(&stream, "g", &tender(0), "param_0", &w, 1.0).is_empty());
+        // the reported crossings are the moved edge's alone — the held rest is
+        // computed but withheld
+        let found = crossings(&ga);
+        assert_eq!(found.len(), 1, "{:?}", found);
+        assert_eq!(found[0].dial_tender, tender(0));
+        assert_eq!(found[0].listener, listener);
+        let dial_alarms = alarms_for_dial(&stream, "g", &tender(0), "param_0", &w, 1.0);
+        assert_eq!(dial_alarms.len(), 1, "{:?}", dial_alarms);
     }
 
     #[test]
