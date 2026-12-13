@@ -186,8 +186,12 @@ pub struct ListenerFit {
     /// The residual's robust scatter (MAD × 1.4826) over W.
     pub sigma_short: f64,
     /// The residual's robust scatter over the long trailing window (the buffer's age
-    /// bound), floored at the short window's — the alarm normalizes by this.
+    /// bound), floored at the short window's — the alarm-era normalization, kept for
+    /// the fit's view.
     pub sigma_long: f64,
+    /// The same long-window robust scatter UNFLOORED — the regime finding's
+    /// numerator, so a noise DROP in the long window reads below one.
+    pub sigma_long_raw: f64,
     /// The rows the long-window σ was measured on (0 when the long window could not
     /// be aligned) — the regime finding's sample size.
     pub n_long: usize,
@@ -381,6 +385,7 @@ fn fit_group_at(
                 relationships: Vec::new(),
                 sigma_short: f64::NAN,
                 sigma_long: f64::NAN,
+                sigma_long_raw: f64::NAN,
                 n_long: 0,
                 rho1: f64::NAN,
                 rms: f64::NAN,
@@ -448,8 +453,13 @@ fn fit_group_at(
                 } else {
                     Vec::new()
                 };
+                let sigma_long_raw = if residual_long.len() > 1 {
+                    stream_fit::robust_scatter(&residual_long)
+                } else {
+                    sigma_short
+                };
                 let sigma_long = if residual_long.len() > 1 {
-                    stream_fit::robust_scatter(&residual_long).max(sigma_short)
+                    sigma_long_raw.max(sigma_short)
                 } else {
                     sigma_short
                 };
@@ -463,6 +473,7 @@ fn fit_group_at(
                     relationships,
                     sigma_short,
                     sigma_long,
+                    sigma_long_raw,
                     n_long: residual_long.len(),
                     rho1,
                     rms: fit.rms,
@@ -663,8 +674,8 @@ pub fn consistency(
 // never see it; the hold lasts exactly while the input reads unwhite, and the
 // edges resume by themselves once the unit has followed. The gate reports
 // secs_x2, the engagement time a ×2 jump needs at the relationship's own rate,
-// and its own n_eff. The σ_long/σ_short ratio is the Regime finding,
-// report-only — it holds nothing.
+// and its own n_eff. The long window's UNFLOORED scatter against the reference
+// window's own is the Regime finding, report-only — it holds nothing.
 //
 // Known limits, by design: (1) inside a noise jump only a move whose mean share
 // is BELOW the mean-share bar is held with the rest — the map still re-estimates,
@@ -706,7 +717,8 @@ pub fn hold_secs(wants: &Wants) -> f64 {
 /// window's" and holds nothing — the gate on the fed input is what holds.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct Regime {
-    /// σ_long / σ_short — above 1 the long window's noise grew, below 1 it shrank.
+    /// The UNFLOORED long window's scatter against the reference window's own —
+    /// above 1 the long window's noise grew, below 1 it shrank.
     pub ratio: f64,
     /// |ln ratio| beyond five standard errors of the two scatters' estimates (the
     /// MAD estimator's efficiency 0.37 enters the sample sizes).
@@ -974,13 +986,14 @@ pub fn alarm_group(
         return Some(empty(error, gf.params, errors));
     };
 
-    // The regime finding, report-only: the long window's scatter against the
-    // reference window's own. The order's regime-σ finding — it holds nothing.
+    // The regime finding, report-only: the long window's own scatter — UNFLOORED,
+    // so a drop reads below one — against the reference window's. The order's
+    // regime-σ finding — it holds nothing.
     let regime = (first.sigma_short.is_finite()
         && first.sigma_short > 0.0
-        && first.sigma_long.is_finite())
+        && first.sigma_long_raw.is_finite())
     .then(|| {
-        let ratio = first.sigma_long / first.sigma_short;
+        let ratio = first.sigma_long_raw / first.sigma_short;
         let se = 5.0
             * (1.0 / (0.37 * first.n as f64) + 1.0 / (0.37 * first.n_long.max(1) as f64)).sqrt();
         Regime {
