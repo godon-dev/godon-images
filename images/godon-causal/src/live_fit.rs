@@ -650,22 +650,29 @@ pub fn consistency(
 // The regime gate: the fed input's scatter (z_sd) against the reference window's
 // own residual scatter measured the same way (f.rms / f.sigma_short — both in
 // units of σ; under a stable regime the two agree, autocorrelation inflating both
-// alike). Held while the input's scatter is beyond WHITENESS_RATIO times the
-// reference's AND its mean is under WHITENESS_MEAN_SHARE of it: the noise grew
-// while the mean stayed at zero — noise moved, not a dial (a true gain change
-// clears the mean share for every move past k). A held relationship's CUSUM is
-// computed and shown, but `crossings` skips it — the latch, the log line and
-// `aimed` never see it; the hold lasts exactly while the input is unwhite, and
-// the edges resume by themselves once the unit has followed. The σ_long/σ_short
-// ratio is the Regime finding, report-only — it holds nothing.
+// alike). The bars DERIVE from the circumstances at every evaluation — the
+// holder's catch: derive from circumstances the timings. The scatter bar is
+// 1 + GATE_Z·√(1/(2·n_eff) + 1/(2·n_ref_eff)), the mean-share bar
+// min(GATE_Z/√n_eff, k/√(1+k²)), with n_eff = fed·(1−ρ₁)/(1+ρ₁) the fed rows'
+// effective count and n_ref_eff the reference window's own — with few fed rows
+// the bars sit wide (two noisy rows prove nothing) and they tighten as the
+// window fills. Held while the input's scatter is beyond the scatter bar AND its
+// mean under the mean-share bar: the noise grew while the mean stayed at zero —
+// noise moved, not a dial (a true gain change of size k sits at k/√(1+k²), never
+// beneath it). A held relationship's CUSUM is computed and shown, but
+// `crossings` skips it — the latch, the log line and `aimed` never see it; the
+// hold lasts exactly while the input reads unwhite, and the edges resume by
+// themselves once the unit has followed. The gate reports secs_x2, the
+// engagement time a ×2 jump needs at the relationship's own rate. The
+// σ_long/σ_short ratio is the Regime finding, report-only — it holds nothing.
 //
 // Known limits, by design: (1) a gain change INSIDE a noise jump is held with
 // everything else — the map still re-estimates, that edge's alarm is lost for the
-// episode; (2) the hold needs the fed rows to see the new noise — about 5–10 s at
-// ~2.7 rows/s after a ×3 jump; (3) a jump smaller than ×1.8 rides the unit
-// un-held; (4) a sparse murmur pays about 1.3× the false-alarm budget the ARL
-// formula sizes (its increments' variance is 1 + k²·E[w²]) — the soak room
-// measures it; h is never bent.
+// episode; (2) the hold needs the fed rows to see the new noise — secs_x2, about
+// 10 s at ~2.7 rows/s for a ×2 jump; (3) a jump that never clears the scatter bar
+// rides the unit un-held; (4) a sparse murmur pays about 1.3× the false-alarm
+// budget the ARL formula sizes (its increments' variance is 1 + k²·E[w²]) — the
+// soak room measures it; h is never bent.
 //
 // The reference window ends where the detection window begins, so the pre-change
 // samples inside the detection window are scored against a clean map and never
@@ -705,18 +712,41 @@ pub struct Regime {
     pub changed: bool,
 }
 
-/// The regime gate's first bar: the fed input's scatter measured against the
-/// REFERENCE window's own residual scatter (`f.rms / f.sigma_short`, both in units
-/// of σ — under a stable regime the two agree, autocorrelation included). Beyond
-/// this ratio the input's noise — not a dial — has moved. A ×1.8 jump clears it; a
-/// smaller one rides the unit un-held.
-pub const WHITENESS_RATIO: f64 = 1.8;
+/// The regime gate's one set constant: the bars' z — how many standard errors the
+/// fed input's scatter and mean may sit from white before the gate reads a regime
+/// change. The bars themselves derive from the circumstances at every evaluation —
+/// the sample sizes seen, the residual's autocorrelation, k (the holder's catch:
+/// derive from circumstances the timings).
+pub const GATE_Z: f64 = 5.0;
 
-/// The regime gate's second bar: the share of its scatter the input's mean may
-/// reach before the input reads as a dial's move rather than noise — held only
-/// while `|z_mean| < WHITENESS_MEAN_SHARE · z_sd`. A true gain change clears this
-/// share for every move past k: its |mean|/sd is `dz/√(1+dz²)` ≥ 0.35.
-pub const WHITENESS_MEAN_SHARE: f64 = 0.35;
+/// The regime gate's read of one relationship at one evaluation. The bars are
+/// derived, not set: with few fed rows they sit wide (two noisy rows prove
+/// nothing), and they tighten as the window fills. `held` withholds the
+/// relationship's crossings while it lasts.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct Gate {
+    /// The fed input's scatter against the reference window's own residual
+    /// scatter, both in units of σ: z_sd / (f.rms / f.sigma_short).
+    pub ratio: f64,
+    /// The fed input's mean over its scatter, signed — the hold reads its size.
+    pub mean_share: f64,
+    /// The scatter bar: 1 + GATE_Z·√(1/(2·n_eff) + 1/(2·n_ref_eff)), with
+    /// n_eff = fed·(1−ρ₁)/(1+ρ₁) the fed rows' effective count and n_ref_eff the
+    /// reference window's own. Beyond it the input's noise — not a dial — has
+    /// moved.
+    pub scatter_bar: f64,
+    /// The mean-share bar: min(GATE_Z/√n_eff, k/√(1+k²)). Beneath it the input's
+    /// mean reads zero; a true gain change of size k sits at k/√(1+k²), so a real
+    /// move never reads as noise.
+    pub mean_share_bar: f64,
+    /// The engagement time for a ×2 noise jump, in seconds:
+    /// fed·(scatter_bar²−1)/(3·rate) — how long the hold needs to see the new
+    /// noise at the relationship's own rate.
+    pub secs_x2: f64,
+    /// True when ratio > scatter_bar and |mean_share| < mean_share_bar: the noise
+    /// moved while the mean stayed at zero.
+    pub held: bool,
+}
 
 /// Which way the dial's share moved at the crossing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
@@ -797,12 +827,10 @@ pub struct CusumState {
     /// The detection rows not scoreable: no reading, a column without a value.
     pub skipped: usize,
     pub crossings: usize,
-    /// True when the regime gate held this relationship's edges: the input's
-    /// scatter says its noise moved, not a dial. The CUSUM is computed and shown,
-    /// but its crossings are withheld while the input stays unwhite.
-    pub gated: bool,
-    /// The gate's own words when held.
-    pub gate: Option<String>,
+    /// The regime gate's read of this relationship: the bars derived from the
+    /// circumstances, and whether the hold stands. While `gate.held`, the CUSUM
+    /// is computed and shown but `crossings` withholds it.
+    pub gate: Gate,
     /// The fed input's excitation — √S, the RMS of the dial's movement the other
     /// moving dials do not explain, in dial units. Every fed relationship has some.
     pub excitation: f64,
@@ -845,8 +873,9 @@ pub struct GroupAlarm {
     /// The regime finding from the reference fit — the long window's scatter against
     /// the reference window's own. `None` when the fit has no σ.
     pub regime: Option<Regime>,
-    /// The regime gate's two bars in force (whiteness_ratio, mean_share).
-    pub gate: (f64, f64),
+    /// The regime gate's one set constant (GATE_Z); the bars derive from the
+    /// circumstances at every evaluation and each relationship carries its own.
+    pub gate: f64,
     pub fits: Vec<ListenerAlarm>,
     /// Why no evaluation ran (no rows in the reference window); `None` when it ran.
     pub error: Option<String>,
@@ -904,7 +933,7 @@ pub fn alarm_group(
         detection,
         params,
         regime: None,
-        gate: (WHITENESS_RATIO, WHITENESS_MEAN_SHARE),
+        gate: GATE_Z,
         fits,
         error: Some(error),
     };
@@ -1253,27 +1282,41 @@ pub fn alarm_group(
             } else {
                 f64::NAN
             };
-            // The regime gate, on the input where it bites: the fed input's scatter
-            // against the REFERENCE window's own residual scatter measured the same
-            // way (both in units of σ; under a stable regime the two agree,
-            // autocorrelation inflating both alike). Held while the input's noise
-            // grew and its mean stayed at zero — noise moved, not a dial; a true
-            // gain change never matches it, its |mean|/sd clearing the mean share
-            // for every move past k. A held relationship's CUSUM is computed and
-            // shown, but `crossings` skips it: the hold lasts exactly while the
-            // input is unwhite, and the edges resume by themselves once the unit
-            // (σ_short, one reference window) has followed.
+            // The regime gate, on the input where it bites — the bars DERIVED from
+            // the circumstances at every evaluation (the holder's catch), GATE_Z
+            // the one set constant. The fed rows' effective count and the
+            // reference window's own (the residual's lag-1 autocorrelation
+            // discounting both alike) set how wide the bars sit: with few fed
+            // rows they are wide — two noisy rows prove nothing — and they
+            // tighten as the window fills. Held while the input's scatter is
+            // beyond the scatter bar AND its mean under the mean-share bar: the
+            // noise moved while the mean stayed at zero — not a dial (a true gain
+            // change of size k sits at k/√(1+k²), never beneath it). A held
+            // relationship's CUSUM is computed and shown, but `crossings` skips
+            // it; secs_x2 is the engagement time the hold needs for a ×2 jump.
+            let whiten = (1.0 - f.rho1) / (1.0 + f.rho1);
+            let n_eff = fed.len() as f64 * whiten;
+            let n_ref_eff = f.n as f64 * whiten;
+            let scatter_bar = 1.0 + GATE_Z * (1.0 / (2.0 * n_eff) + 1.0 / (2.0 * n_ref_eff)).sqrt();
+            let mean_share_bar = (GATE_Z / n_eff.sqrt()).min(k / (1.0 + k * k).sqrt());
+            let mean_share = z_mean / z_sd;
             let ref_sd = f.rms / f.sigma_short;
             let ratio = z_sd / ref_sd;
-            let gated = z_sd.is_finite()
-                && z_mean.is_finite()
-                && ratio > WHITENESS_RATIO
-                && z_mean.abs() < WHITENESS_MEAN_SHARE * z_sd;
-            let gate = gated.then(|| {
-                format!(
-                    "noise regime changed: the input's scatter is {ratio:.2}× the reference's, its mean at {z_mean:+.2}σ"
-                )
-            });
+            let held =
+                ratio.is_finite() && ratio > scatter_bar && mean_share.abs() < mean_share_bar;
+            let secs_x2 = if params.rate > 0.0 {
+                fed.len() as f64 * (scatter_bar * scatter_bar - 1.0) / (3.0 * params.rate)
+            } else {
+                f64::INFINITY
+            };
+            let gate_read = Gate {
+                ratio,
+                mean_share,
+                scatter_bar,
+                mean_share_bar,
+                secs_x2,
+                held,
+            };
             relationships.push(RelationshipAlarm {
                 dial_tender: rel.dial_tender.clone(),
                 dial_param: rel.dial_param.clone(),
@@ -1286,8 +1329,7 @@ pub fn alarm_group(
                     fed: fed.len(),
                     skipped,
                     crossings,
-                    gated,
-                    gate,
+                    gate: gate_read,
                     excitation: sqrt_s,
                     z_mean,
                     z_sd,
@@ -1308,7 +1350,7 @@ pub fn alarm_group(
         detection,
         params: gf.params,
         regime,
-        gate: (WHITENESS_RATIO, WHITENESS_MEAN_SHARE),
+        gate: GATE_Z,
         fits: out,
         error: None,
     })
@@ -1323,7 +1365,7 @@ pub fn crossings(ga: &GroupAlarm) -> Vec<Alarm> {
         .filter_map(|r| {
             r.cusum
                 .as_ref()
-                .filter(|c| !c.gated)
+                .filter(|c| !c.gate.held)
                 .and_then(|c| c.last.clone())
         })
         .collect()
@@ -1437,8 +1479,7 @@ pub fn view_with_alarms(
                 "unit": "sigma_short",
                 "regime": ga.regime,
                 "gate": {
-                    "whiteness_ratio": ga.gate.0,
-                    "mean_share": ga.gate.1,
+                    "gate_z": ga.gate,
                 },
                 "error": ga.error,
             });
@@ -2345,7 +2386,18 @@ mod tests {
                             // The gate never holds under no change, and every fed
                             // relationship carries excitation — the dial moved apart from
                             // the others enough to score
-                            assert!(!c.gated, "now {now}: {} <- {} gated", l, r.dial_tender);
+                            assert!(
+                                !c.gate.held,
+                                "now {now}: {} <- {} held: {:?}",
+                                l, r.dial_tender, c.gate
+                            );
+                            assert!(
+                                c.gate.scatter_bar > 1.0 && c.gate.mean_share_bar > 0.0,
+                                "now {now}: {} <- {} bars {:?}",
+                                l,
+                                r.dial_tender,
+                                c.gate
+                            );
                             assert!(
                                 c.excitation > 0.0,
                                 "now {now}: {} <- {} excitation {}",
@@ -2758,11 +2810,24 @@ mod tests {
         for f in &ga.fits {
             for r in &f.relationships {
                 if let Some(c) = &r.cusum {
-                    assert!(c.gated, "{}/{}: {:?}", r.dial_tender, f.reading, c.gate);
                     assert!(
-                        c.gate.as_deref().unwrap().contains("noise regime changed"),
-                        "{:?}",
+                        c.gate.held,
+                        "{}/{}: ratio {} vs bar {}",
+                        r.dial_tender, f.reading, c.gate.ratio, c.gate.scatter_bar
+                    );
+                    assert!(
+                        c.gate.ratio > c.gate.scatter_bar,
+                        "{}/{}: the numbers must say why: {:?}",
+                        r.dial_tender,
+                        f.reading,
                         c.gate
+                    );
+                    assert!(
+                        c.gate.secs_x2.is_finite() && c.gate.secs_x2 > 0.0,
+                        "{}/{}: the engagement time {:?}",
+                        r.dial_tender,
+                        f.reading,
+                        c.gate.secs_x2
                     );
                     assert!(
                         c.crossings == 0 && c.last.is_none(),
@@ -2791,9 +2856,9 @@ mod tests {
             for r in &f.relationships {
                 if let Some(c) = &r.cusum {
                     assert!(
-                        !c.gated,
-                        "{}/{} still gated: {:?}",
-                        r.dial_tender, f.reading, c.gate
+                        !c.gate.held,
+                        "{}/{} still held: ratio {} vs bar {}",
+                        r.dial_tender, f.reading, c.gate.ratio, c.gate.scatter_bar
                     );
                 }
             }
@@ -2829,7 +2894,7 @@ mod tests {
         for f in &ga.fits {
             for r in &f.relationships {
                 if let Some(c) = &r.cusum {
-                    assert!(c.gated, "{}/{}: {:?}", r.dial_tender, f.reading, c.gate);
+                    assert!(c.gate.held, "{}/{}: {:?}", r.dial_tender, f.reading, c.gate);
                     assert!(
                         c.crossings == 0 && c.last.is_none(),
                         "{}/{} crossed: {:?}",
