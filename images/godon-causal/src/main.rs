@@ -5980,12 +5980,8 @@ mod alarm_tests {
             .0;
         assert_eq!(v["alarm"]["unit"], "sigma_short");
         assert_eq!(
-            v["alarm"]["gate"]["whiteness_ratio"].as_f64(),
-            Some(live_fit::WHITENESS_RATIO)
-        );
-        assert_eq!(
-            v["alarm"]["gate"]["mean_share"].as_f64(),
-            Some(live_fit::WHITENESS_MEAN_SHARE)
+            v["alarm"]["gate"]["gate_z"].as_f64(),
+            Some(live_fit::GATE_Z)
         );
         assert!(
             v["alarm"]["regime"].is_object(),
@@ -5994,11 +5990,12 @@ mod alarm_tests {
         );
         let rels = v["fits"][0]["relationships"].as_array().unwrap();
         let r0 = rels.iter().find(|r| r["dial_tender"] == tender(0)).unwrap();
-        assert_eq!(r0["cusum"]["gated"], false, "no jump: nothing held");
+        assert_eq!(r0["cusum"]["gate"]["held"], false, "no jump: nothing held");
         assert!(r0["cusum"]["excitation"].as_f64().unwrap() > 0.0);
 
-        // world 5 — the noise jump, no flip: every edge held, the gate says why,
-        // and the walk view aims nothing (the held edges never reach the latch)
+        // world 5 — the noise jump, no flip: every edge held (the numbers say
+        // why), and the walk view aims nothing (the held edges never reach the
+        // latch)
         let state = seeded_noise_jump().await;
         let v = get_fit(State(state.clone()), Path(tender(N - 1)), fit_query("g"))
             .await
@@ -6006,15 +6003,14 @@ mod alarm_tests {
             .0;
         let rels = v["fits"][0]["relationships"].as_array().unwrap();
         let r0 = rels.iter().find(|r| r["dial_tender"] == tender(0)).unwrap();
-        assert_eq!(r0["cusum"]["gated"], true);
+        assert_eq!(r0["cusum"]["gate"]["held"], true);
         assert!(
-            r0["cusum"]["gate"]
-                .as_str()
-                .unwrap()
-                .contains("noise regime changed"),
+            r0["cusum"]["gate"]["ratio"].as_f64().unwrap()
+                > r0["cusum"]["gate"]["scatter_bar"].as_f64().unwrap(),
             "{}",
             r0["cusum"]["gate"]
         );
+        assert!(r0["cusum"]["gate"]["secs_x2"].as_f64().unwrap() > 0.0);
         let walk = walk_view(State(state.clone()), Path(tender(0)), walk_query("g")).await;
         assert!(walk["aimed"].is_null(), "{:?}", walk["aimed"]);
     }
