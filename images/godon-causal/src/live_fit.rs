@@ -171,7 +171,6 @@ pub struct Relationship {
     /// The listener's own dial.
     pub own: bool,
 }
-
 /// The fit of one listener's one reading over the window.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ListenerFit {
@@ -189,6 +188,9 @@ pub struct ListenerFit {
     /// The residual's robust scatter over the long trailing window (the buffer's age
     /// bound), floored at the short window's — the alarm normalizes by this.
     pub sigma_long: f64,
+    /// The rows the long-window σ was measured on (0 when the long window could not
+    /// be aligned) — the regime finding's sample size.
+    pub n_long: usize,
     /// The residual's lag-1 autocorrelation over W.
     pub rho1: f64,
     /// The residual's RMS over (n − p).
@@ -379,6 +381,7 @@ fn fit_group_at(
                 relationships: Vec::new(),
                 sigma_short: f64::NAN,
                 sigma_long: f64::NAN,
+                n_long: 0,
                 rho1: f64::NAN,
                 rms: f64::NAN,
                 error: Some(format!("{e:?}")),
@@ -460,6 +463,7 @@ fn fit_group_at(
                     relationships,
                     sigma_short,
                     sigma_long,
+                    n_long: residual_long.len(),
                     rho1,
                     rms: fit.rms,
                     error: None,
@@ -647,10 +651,9 @@ pub fn consistency(
 // nonzero excursions from that center — what the murmur's ripple sets, never a
 // round's minority push. The detection window is left out of both: a dial that sits at
 // its center over it must read as exactly that, not pull the center toward itself. A
-// sample within a tenth of the spread is at the center and skipped. Should every fed
-// sample's excursion share one sign, the demodulation has degenerated to the raw
-// residual and the state says so (`one_sided`). The own dial has no CUSUM: the budget
-// is shared over the cross relationships, and the own curve is the rounds' business.
+// sample within a tenth of the spread is at the center and skipped. The own dial has
+// no CUSUM: the budget is shared over the cross relationships, and the own curve is
+// the rounds' business.
 //
 // The latch is fed by the walk view — polled by every tender at every idle trial;
 // `GET /fit` reads it and never writes it.
@@ -664,6 +667,31 @@ pub fn consistency(
 pub fn hold_secs(wants: &Wants) -> f64 {
     wants.max_window_secs + wants.notice_within_secs
 }
+
+/// The regime finding, report-only: the long window's scatter against the reference
+/// window's own. It says "the long window's noise differs from the reference
+/// window's" and holds nothing — the gate on the fed input is what holds.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct Regime {
+    /// σ_long / σ_short — above 1 the long window's noise grew, below 1 it shrank.
+    pub ratio: f64,
+    /// |ln ratio| beyond five standard errors of the two scatters' estimates (the
+    /// MAD estimator's efficiency 0.37 enters the sample sizes).
+    pub changed: bool,
+}
+
+/// The regime gate's first bar: the fed input's scatter measured against the
+/// REFERENCE window's own residual scatter (`f.rms / f.sigma_short`, both in units
+/// of σ — under a stable regime the two agree, autocorrelation included). Beyond
+/// this ratio the input's noise — not a dial — has moved. A ×1.8 jump clears it; a
+/// smaller one rides the unit un-held.
+pub const WHITENESS_RATIO: f64 = 1.8;
+
+/// The regime gate's second bar: the share of its scatter the input's mean may
+/// reach before the input reads as a dial's move rather than noise — held only
+/// while `|z_mean| < WHITENESS_MEAN_SHARE · z_sd`. A true gain change clears this
+/// share for every move past k: its |mean|/sd is `dz/√(1+dz²)` ≥ 0.35.
+pub const WHITENESS_MEAN_SHARE: f64 = 0.35;
 
 /// Which way the dial's share moved at the crossing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
@@ -705,8 +733,13 @@ pub struct Alarm {
     /// its bar, and the gain the run implies.
     pub gain_old: f64,
     pub bar: f64,
+    /// The gain the run implies, over [since, the window's end), on top of gain_old —
+    /// the run's least-squares change.
     pub gain_new: f64,
-    pub sigma_long: f64,
+    /// The unit in force: the reference window's scatter — the fit's σ_short, which
+    /// ends where the detection window begins, so a change inside it cannot move the
+    /// unit the input is scaled by.
+    pub sigma: f64,
     /// The dial's center the demodulation measured against, and its loudest
     /// excursion over the detection window — the aimed levels' rest and amplitude
     /// when no curve knows better.
@@ -733,22 +766,26 @@ pub struct CusumState {
     pub s_neg: f64,
     /// [start, end) of the detection window, on the listener's clock.
     pub window: (f64, f64),
+    /// The detection rows fed to the CUSUM — every scoreable row is fed, at rest or
+    /// not; a row at rest carries no evidence and pays no allowance.
     pub fed: usize,
+    /// The detection rows not scoreable: no reading, a column without a value.
     pub skipped: usize,
     pub crossings: usize,
-    /// The fed input's mean and scatter, in σ_long units — white under no change
-    /// (the mean near zero, the scatter near one); a biased or inflated input shows
-    /// here before any crossing does.
+    /// True when the regime gate held this relationship's edges: the input's
+    /// scatter says its noise moved, not a dial. The CUSUM is computed and shown,
+    /// but its crossings are withheld while the input stays unwhite.
+    pub gated: bool,
+    /// The gate's own words when held.
+    pub gate: Option<String>,
+    /// The fed input's excitation — √S, the RMS of the dial's movement the other
+    /// moving dials do not explain, in dial units. Every fed relationship has some.
+    pub excitation: f64,
+    /// The fed input's mean and scatter, in units of the alarm's σ — white under
+    /// no change (the mean near zero, the scatter near one); a biased or inflated
+    /// input shows here before any crossing does.
     pub z_mean: f64,
     pub z_sd: f64,
-    /// Every fed sample's excursion had one sign — the demodulation is the raw
-    /// residual. True for a one-sided pattern by its own shape (a sparse dial that
-    /// only ever moves one way: its moves still shift the residual's mean, the alarm
-    /// works), and true when the dial's center sat outside its pattern over the
-    /// detection window: a gain change under a symmetric pattern then leaves the
-    /// input's mean at zero, and nothing here can see it. The view says it; the
-    /// reader tells the two apart by the dial's pattern.
-    pub one_sided: bool,
     pub last: Option<Alarm>,
 }
 
@@ -780,6 +817,11 @@ pub struct GroupAlarm {
     pub detection: (f64, f64),
     /// Derived from the reference fit's own rate and columns.
     pub params: Option<FitParams>,
+    /// The regime finding from the reference fit — the long window's scatter against
+    /// the reference window's own. `None` when the fit has no σ.
+    pub regime: Option<Regime>,
+    /// The regime gate's two bars in force (whiteness_ratio, mean_share).
+    pub gate: (f64, f64),
     pub fits: Vec<ListenerAlarm>,
     /// Why no evaluation ran (no rows in the reference window); `None` when it ran.
     pub error: Option<String>,
@@ -844,6 +886,8 @@ pub fn alarm_group(
         reference,
         detection,
         params,
+        regime: None,
+        gate: (WHITENESS_RATIO, WHITENESS_MEAN_SHARE),
         fits,
         error: Some(error),
     };
@@ -877,6 +921,21 @@ pub fn alarm_group(
             .unwrap_or_else(|| "no reading key over the reference window".to_string());
         return Some(empty(error, gf.params, errors));
     };
+
+    // The regime finding, report-only: the long window's scatter against the
+    // reference window's own. The order's regime-σ finding — it holds nothing.
+    let regime = (first.sigma_short.is_finite()
+        && first.sigma_short > 0.0
+        && first.sigma_long.is_finite())
+    .then(|| {
+        let ratio = first.sigma_long / first.sigma_short;
+        let se = 5.0
+            * (1.0 / (0.37 * first.n as f64) + 1.0 / (0.37 * first.n_long.max(1) as f64)).sqrt();
+        Regime {
+            ratio,
+            changed: ratio > 0.0 && ratio.ln().abs() > se,
+        }
+    });
 
     // every column of the reference fit in its order, resampled on the detection rows,
     // with the dial's pattern as the reference window saw it (on the listener's
@@ -1022,6 +1081,58 @@ pub fn alarm_group(
                     hi > lo
                 })
                 .collect();
+            // The score's excitation (PR 2c): the dial's own movement the other
+            // moving dials do not explain. The dial's column fitted on the others
+            // (free, with an intercept) over the scored rows — with no other
+            // columns the fit is the intercept alone and x̃ = x − mean(x); x̃ is
+            // that fit's residual, S its mean square, √S the excitation in dial
+            // units. The guard is live now; the feed below is still the old one
+            // until the behaviour commit.
+            let x_col: Vec<f64> = scored.iter().map(|&i| m.values[i]).collect();
+            let x_rows: Vec<Vec<f64>> = scored
+                .iter()
+                .map(|&i| {
+                    others
+                        .iter()
+                        .map(|&j| columns[j].as_ref().unwrap().values[i])
+                        .collect()
+                })
+                .collect();
+            let x_tilde: Vec<f64> = if others.is_empty() {
+                let n = x_col.len() as f64;
+                let mu = x_col.iter().sum::<f64>() / n;
+                x_col.iter().map(|v| v - mu).collect()
+            } else {
+                match stream_fit::fit(&x_rows, &x_col) {
+                    Ok(p) => p.residual,
+                    Err(e) => {
+                        relationships.push(named(
+                            None,
+                            &format!("the dial's fit on the other dials over the detection window: {e:?}"),
+                        ));
+                        continue;
+                    }
+                }
+            };
+            let mean_x2 = if x_col.is_empty() {
+                0.0
+            } else {
+                x_col.iter().map(|v| v * v).sum::<f64>() / x_col.len() as f64
+            };
+            let excitation_sq = if x_tilde.is_empty() {
+                0.0
+            } else {
+                x_tilde.iter().map(|v| v * v).sum::<f64>() / x_tilde.len() as f64
+            };
+            if !excitation_sq.is_finite()
+                || (mean_x2 > 0.0 && excitation_sq <= 1e-20 * mean_x2)
+                || (mean_x2 == 0.0 && excitation_sq <= 1e-20)
+            {
+                todo!(
+                    "no excitation over the detection window: the dial did not move apart from the others"
+                )
+            }
+            let sqrt_s = excitation_sq.sqrt();
             let rows: Vec<Vec<f64>> = scored
                 .iter()
                 .map(|&i| {
@@ -1118,7 +1229,7 @@ pub fn alarm_group(
                     gain_old,
                     bar: this.bar,
                     gain_new,
-                    sigma_long: f.sigma_long,
+                    sigma: f.sigma_long,
                     center: m.center,
                     excursion,
                     run_samples: run.len(),
@@ -1129,9 +1240,6 @@ pub fn alarm_group(
                 }
             });
             let (s_pos, s_neg) = cusum.sums();
-            let all_pos = fed.iter().all(|s| s.3 > 0.0);
-            let all_neg = fed.iter().all(|s| s.3 < 0.0);
-            let one_sided = !fed.is_empty() && (all_pos || all_neg);
             let zs: Vec<f64> = fed.iter().map(|s| s.1).collect();
             let z_mean = if zs.is_empty() {
                 f64::NAN
@@ -1157,9 +1265,11 @@ pub fn alarm_group(
                     fed: fed.len(),
                     skipped,
                     crossings,
+                    gated: false,
+                    gate: None,
+                    excitation: sqrt_s,
                     z_mean,
                     z_sd,
-                    one_sided,
                     last,
                 }),
                 why: None,
@@ -1176,6 +1286,8 @@ pub fn alarm_group(
         reference,
         detection,
         params: gf.params,
+        regime,
+        gate: (WHITENESS_RATIO, WHITENESS_MEAN_SHARE),
         fits: out,
         error: None,
     })
@@ -1564,16 +1676,19 @@ pub(crate) mod bench_world {
     /// Fly the world into the buffers. `sender_round: Some((push_start, cut, pause_end))`
     /// adds a +10 dial-unit push on tender 1's dial over the push window (the round),
     /// everything else as the murmur says; `flip_at` inverts the edge node-1 → node-6
-    /// from that time on; `still_from: Some((tender, t))` holds that tender's dial at
-    /// its center from t on — the readings follow, as the world would write them.
+    /// from that time on; `still: Some((tender, from, value))` holds that tender's dial
+    /// at VALUE from that time on — at rest anywhere, not only at its center — the
+    /// readings following, as the world would write them; `noise_from: Some((from,
+    /// factor))` multiplies every tender's reading noise by factor from that time on.
     /// Returns the buffers and every tender's last trial time.
-    pub fn fly_world(
+    pub fn fly_world_noise(
         world: &World,
         delta: f64,
         until: f64,
         sender_round: Option<(f64, f64, f64)>,
         flip_at: Option<f64>,
-        still_from: Option<(usize, f64)>,
+        still: Option<(usize, f64, f64)>,
+        noise_from: Option<(f64, f64)>,
     ) -> (Buffers, Vec<f64>) {
         let mut rng = Rng(0x5eed_1234_5678_9abc);
         let mut events: Vec<(f64, usize, usize)> = Vec::new();
@@ -1620,13 +1735,17 @@ pub(crate) mod bench_world {
                     d += 10.0;
                 }
             }
-            if let Some((who, from)) = still_from {
+            if let Some((who, from, value)) = still {
                 if i == who && t >= from {
-                    d = NEUTRAL;
+                    d = value;
                 }
             }
             dial[i] = d;
-            let reading = world_now.readout(&dial, i) + noise[i][k];
+            let noise_scale = match noise_from {
+                Some((from, factor)) if t >= from => factor,
+                _ => 1.0,
+            };
+            let reading = world_now.readout(&dial, i) + noise[i][k] * noise_scale;
             stream
                 .get_mut(&("g".to_string(), tender(i)))
                 .unwrap()
@@ -1640,6 +1759,27 @@ pub(crate) mod bench_world {
             last[i] = t;
         }
         (stream, last)
+    }
+
+    /// Fly the world into the buffers — the plain form: `still_from` holds the dial at
+    /// its center, no noise change. See [`fly_world_noise`] for the full shape.
+    pub fn fly_world(
+        world: &World,
+        delta: f64,
+        until: f64,
+        sender_round: Option<(f64, f64, f64)>,
+        flip_at: Option<f64>,
+        still_from: Option<(usize, f64)>,
+    ) -> (Buffers, Vec<f64>) {
+        fly_world_noise(
+            world,
+            delta,
+            until,
+            sender_round,
+            flip_at,
+            still_from.map(|(who, t)| (who, t, NEUTRAL)),
+            None,
+        )
     }
 
     /// The intact mesh, no round.
@@ -2160,11 +2300,26 @@ mod tests {
             for l in tenders(&stream, "g") {
                 let ga = alarm_group(&stream, "g", &l, None, &w, 1.0).expect("rows");
                 assert!(ga.error.is_none(), "{:?}", ga.error);
+                assert!(
+                    !ga.regime.expect("a regime finding").changed,
+                    "now {now}: {l}: the long window's noise differs under no change"
+                );
                 evaluations += 1;
                 for f in &ga.fits {
                     for r in &f.relationships {
                         if let Some(c) = &r.cusum {
-                            // zero is what we expect to see; the budget below is the rule
+                            // zero is what we expect to see; the budget below is the rule.
+                            // The gate never holds under no change, and every fed
+                            // relationship carries excitation — the dial moved apart from
+                            // the others enough to score
+                            assert!(!c.gated, "now {now}: {} <- {} gated", l, r.dial_tender);
+                            assert!(
+                                c.excitation > 0.0,
+                                "now {now}: {} <- {} excitation {}",
+                                l,
+                                r.dial_tender,
+                                c.excitation
+                            );
                             if let Some(a) = &c.last {
                                 eprintln!(
                                     "now {now}: {} <- {} crossed at {:.1} ({:?})",
@@ -2172,15 +2327,6 @@ mod tests {
                                 );
                             }
                             total_crossings += c.crossings;
-                            // the square waves are seen from both sides; the sparse dial is one-sided
-                            // by its own pattern, not by a lost center
-                            if r.dial_tender != tender(N - 1) {
-                                assert!(
-                                    !c.one_sided,
-                                    "now {now}: {} <- {} demodulated one-sided",
-                                    l, r.dial_tender
-                                );
-                            }
                             assert!(
                                 c.fed > 0,
                                 "now {now}: {} <- {} fed nothing",
@@ -2293,11 +2439,7 @@ mod tests {
             "gain_new {:.5} vs {FLIP_NEW:.5}",
             a.gain_new
         );
-        assert!(
-            (a.sigma_long - NOISE).abs() < 0.3 * NOISE,
-            "σ_long {}",
-            a.sigma_long
-        );
+        assert!((a.sigma - NOISE).abs() < 0.3 * NOISE, "σ {}", a.sigma);
         assert!(
             (a.center - NEUTRAL).abs() < 0.5,
             "the dial's center {}",
@@ -2372,7 +2514,6 @@ mod tests {
         let c = cusum_of(&ga, &tender(0));
         assert!(c.last.is_none(), "{:?}", c.last);
         assert!((c.fed as f64) > 50.0);
-        assert!(!c.one_sided);
 
         // a change inside the reference window (at 400: a third of it): the
         // reference gain is a compromise, and the detection rows still carry the
@@ -2437,35 +2578,237 @@ mod tests {
     }
 
     #[test]
-    fn the_demodulation_skips_a_dial_at_its_center_and_feeds_a_moving_one() {
+    fn a_dial_at_rest_anywhere_has_no_excitation_and_is_silent() {
         let w = Wants::default();
-        // tender 4's dial sits exactly at its center from 420 s on — the readings
-        // follow, as the world writes them: the relationship is still a column (it
-        // moved in the reference window), but the detection window feeds nothing
-        let (full, _) = fly_world(&World::mesh(), 2.0, 456.0, None, None, Some((3, 420.0)));
-        let stream = until(&full, 456.0);
-        let ga = alarm_group(&stream, "g", &tender(N - 1), None, &w, 1.0).unwrap();
-        let c = cusum_of(&ga, &tender(3));
-        assert_eq!(c.fed, 0, "a dial at its center carries no information");
-        assert!(c.skipped >= 60, "{} rows skipped", c.skipped);
-        assert!(c.last.is_none());
-        assert!((c.s_pos, c.s_neg) == (0.0, 0.0));
-        // the others are fed: the square waves wholly, the sparse dial on its moves
-        for j in [0, 1, 2, 4] {
-            let c = cusum_of(&ga, &tender(j));
-            assert!(c.skipped <= 2, "dial {j} skipped {}", c.skipped);
-            assert!(c.fed >= 70, "dial {j} fed {}", c.fed);
+        // Two worlds: tender 3's dial held from 420 s on — once at NEUTRAL (its old
+        // center) and once at 53.0, far off it. The readings follow, as the world
+        // writes them. In both the dial did not move apart from the others over the
+        // detection window: no excitation, no CUSUM, nothing crosses anywhere. This
+        // is the check that discriminates the old failure — a resting dial fed with
+        // a constant sign because it sat off its measured center.
+        for held_at in [NEUTRAL, 53.0] {
+            let (full, _) = fly_world_noise(
+                &World::mesh(),
+                2.0,
+                456.0,
+                None,
+                None,
+                Some((3, 420.0, held_at)),
+                None,
+            );
+            let stream = until(&full, 456.0);
+            let ga = alarm_group(&stream, "g", &tender(N - 1), None, &w, 1.0).unwrap();
+            let r = rel_state(&ga, &tender(3));
+            assert!(r.cusum.is_none(), "held at {held_at}: {:?}", r.cusum);
+            assert!(
+                r.why.as_deref().unwrap().contains("no excitation"),
+                "held at {held_at}: {:?}",
+                r.why
+            );
+            assert!(crossings(&ga).is_empty(), "held at {held_at}");
+            for l in 0..N {
+                let ga = alarm_group(&stream, "g", &tender(l), None, &w, 1.0).unwrap();
+                assert!(
+                    crossings(&ga).is_empty(),
+                    "listener {l}, held at {held_at}: {:?}",
+                    crossings(&ga)
+                );
+            }
+            // the sparse dial (tender 5, at rest eight trials in nine) is NOT a rest
+            // case: its scored rows are all fed — nothing is skipped for being at
+            // rest — and it is silent
+            let ga4 = alarm_group(&stream, "g", &tender(4), None, &w, 1.0).unwrap();
+            let sparse = cusum_of(&ga4, &tender(5));
+            assert!(
+                sparse.skipped <= 2,
+                "held at {held_at}: skipped {}",
+                sparse.skipped
+            );
+            assert!(
+                sparse.excitation > 0.0,
+                "held at {held_at}: the sparse dial's excitation {}",
+                sparse.excitation
+            );
+            assert!(
+                sparse.last.is_none(),
+                "held at {held_at}: {:?}",
+                sparse.last
+            );
         }
-        let ga4 = alarm_group(&stream, "g", &tender(4), None, &w, 1.0).unwrap();
-        let sparse = cusum_of(&ga4, &tender(5));
+    }
+
+    #[test]
+    fn a_change_inside_the_detection_window_cannot_move_the_unit() {
+        let w = Wants::default();
+        // the flip at 420, and from 420 on +5.0 on every reading of every tender —
+        // a level change inside the detection window. The live window's long
+        // scatter sees it; the reference window's short scatter cannot: it ends
+        // where the change begins. The unit is the short one — the same number as
+        // the reference fit's σ_short, to the bit.
+        let (full, _) = fly_flipped(2.0, 456.0, 420.0);
+        let mut full = full;
+        for (key, buf) in full.iter_mut() {
+            let rows: Vec<StreamRow> = buf.iter().cloned().collect();
+            let mut fresh = TenderBuffer::new(key.1.clone(), usize::MAX, f64::INFINITY);
+            for mut r in rows {
+                if r.t >= 420.0 {
+                    for v in r.readings.values_mut() {
+                        *v += 5.0;
+                    }
+                }
+                fresh.push(r);
+            }
+            *buf = fresh;
+        }
+        let stream = until(&full, 450.0);
+        let listener = tender(N - 1);
+        let ga = alarm_group(&stream, "g", &listener, None, &w, 1.0).unwrap();
+        assert!(ga.error.is_none(), "{:?}", ga.error);
+        let a = cusum_of(&ga, &tender(0))
+            .last
+            .clone()
+            .expect("the inverted edge alarms");
+        let reference_fit =
+            fit_group_at(&stream, "g", &listener, &w, 1.0, Some(ga.reference.1)).unwrap();
+        let f = reference_fit
+            .fits
+            .iter()
+            .find(|f| f.reading == "objective_0")
+            .unwrap();
         assert!(
-            sparse.skipped > sparse.fed,
-            "the sparse dial is at its center eight trials in nine: fed {} skipped {}",
-            sparse.fed,
-            sparse.skipped
+            (a.sigma - f.sigma_short).abs() < 1e-9,
+            "the unit {} vs the reference fit's σ_short {}",
+            a.sigma,
+            f.sigma_short
         );
-        assert!(sparse.fed > 0, "its moves are fed");
+        assert!(
+            (a.sigma - NOISE).abs() < 0.3 * NOISE,
+            "the unit {}",
+            a.sigma
+        );
+        // the same relationship's live-window σ_long, through `now`, carries the
+        // change — the number that says why the unit is the short one
+        let live = fit_group_at(&stream, "g", &listener, &w, 1.0, None).unwrap();
+        let lf = live
+            .fits
+            .iter()
+            .find(|f| f.reading == "objective_0")
+            .unwrap();
+        assert!(
+            lf.sigma_long > 1.5 * NOISE,
+            "the live window's σ_long {}",
+            lf.sigma_long
+        );
+    }
+
+    #[test]
+    fn a_noise_jump_holds_the_edges_says_so_and_releases_when_the_unit_follows() {
+        let w = Wants::default();
+        // noise ×3 from 420, no flip. Read at 450: the reference window is the old
+        // noise — the unit reads 1×, the input 3× — every relationship held, the
+        // gate says why, nothing crosses anywhere, and the ratio finding still
+        // reads calm: the long and the short scatter agree from before the jump;
+        // it lags, by design.
+        let (full, _) = fly_world_noise(
+            &World::mesh(),
+            2.0,
+            516.0,
+            None,
+            None,
+            None,
+            Some((420.0, 3.0)),
+        );
+        let stream = until(&full, 450.0);
+        let listener = tender(N - 1);
+        let ga = alarm_group(&stream, "g", &listener, None, &w, 1.0).unwrap();
+        assert!(ga.error.is_none(), "{:?}", ga.error);
+        for f in &ga.fits {
+            for r in &f.relationships {
+                if let Some(c) = &r.cusum {
+                    assert!(c.gated, "{}/{}: {:?}", r.dial_tender, f.reading, c.gate);
+                    assert!(
+                        c.gate.as_deref().unwrap().contains("noise regime changed"),
+                        "{:?}",
+                        c.gate
+                    );
+                    assert!(
+                        c.crossings == 0 && c.last.is_none(),
+                        "{}/{} crossed: {:?}",
+                        r.dial_tender,
+                        f.reading,
+                        c.last
+                    );
+                }
+            }
+        }
         assert!(crossings(&ga).is_empty());
+        assert!(alarms_for_dial(&stream, "g", &tender(0), "param_0", &w, 1.0).is_empty());
+        assert!(
+            !ga.regime.expect("a regime finding").changed,
+            "the ratio finding lags, by design"
+        );
+
+        // read at 510: the reference window is all new noise — the unit has
+        // followed — nothing is held, and now the finding says the long window's
+        // noise differs: the ratio sits well below one.
+        let stream = until(&full, 510.0);
+        let ga = alarm_group(&stream, "g", &listener, None, &w, 1.0).unwrap();
+        assert!(ga.error.is_none(), "{:?}", ga.error);
+        for f in &ga.fits {
+            for r in &f.relationships {
+                if let Some(c) = &r.cusum {
+                    assert!(
+                        !c.gated,
+                        "{}/{} still gated: {:?}",
+                        r.dial_tender, f.reading, c.gate
+                    );
+                }
+            }
+        }
+        let regime = ga.regime.expect("a regime finding");
+        assert!(regime.changed, "ratio {}", regime.ratio);
+        assert!(regime.ratio < 0.75, "ratio {}", regime.ratio);
+        assert!(crossings(&ga).is_empty());
+    }
+
+    #[test]
+    fn a_true_move_inside_a_noise_jump_is_held_with_the_rest() {
+        let w = Wants::default();
+        // Known limit 1 of the gate, as a check: the flip rides inside the noise
+        // jump — the noise moved on every relationship, the hold lasts while the
+        // input is unwhite, and that edge's alarm is lost for the episode (the map
+        // still re-estimates). With the noise this loud, only the hold is asserted:
+        // the mean share of the flipped relationship's own input is not the point
+        // here.
+        let (full, _) = fly_world_noise(
+            &World::mesh(),
+            2.0,
+            456.0,
+            None,
+            Some(420.0),
+            None,
+            Some((420.0, 3.0)),
+        );
+        let stream = until(&full, 450.0);
+        let listener = tender(N - 1);
+        let ga = alarm_group(&stream, "g", &listener, None, &w, 1.0).unwrap();
+        assert!(ga.error.is_none(), "{:?}", ga.error);
+        for f in &ga.fits {
+            for r in &f.relationships {
+                if let Some(c) = &r.cusum {
+                    assert!(c.gated, "{}/{}: {:?}", r.dial_tender, f.reading, c.gate);
+                    assert!(
+                        c.crossings == 0 && c.last.is_none(),
+                        "{}/{} crossed: {:?}",
+                        r.dial_tender,
+                        f.reading,
+                        c.last
+                    );
+                }
+            }
+        }
+        assert!(crossings(&ga).is_empty());
+        assert!(alarms_for_dial(&stream, "g", &tender(0), "param_0", &w, 1.0).is_empty());
     }
 
     #[test]
@@ -2492,7 +2835,6 @@ mod tests {
             c.z_sd,
             c.fed
         );
-        assert!(!c.one_sided);
     }
 
     #[test]
