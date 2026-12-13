@@ -5831,7 +5831,7 @@ mod alarm_tests {
     //! flown through the stream buffers (`live_fit::bench_world`), the edge node-1 →
     //! node-6 inverted at 420 s.
     use super::*;
-    use crate::live_fit::bench_world::{fly_flipped, tender, until, N};
+    use crate::live_fit::bench_world::{fly_flipped, fly_world_noise, tender, until, World, N};
 
     fn fit_query(group: &str) -> Query<FitViewParams> {
         Query(FitViewParams {
@@ -5853,6 +5853,22 @@ mod alarm_tests {
     async fn seeded() -> Arc<AppState> {
         let state = Arc::new(AppState::new(TrialReader::from_env()));
         let (stream, _) = fly_flipped(2.0, 456.0, 420.0);
+        *state.stream.write().await = until(&stream, 450.0);
+        state
+    }
+
+    /// The noise-jump world: every tender's reading noise ×3 from 420 s on, no flip.
+    async fn seeded_noise_jump() -> Arc<AppState> {
+        let state = Arc::new(AppState::new(TrialReader::from_env()));
+        let (stream, _) = fly_world_noise(
+            &World::mesh(),
+            2.0,
+            456.0,
+            None,
+            None,
+            None,
+            Some((420.0, 3.0)),
+        );
         *state.stream.write().await = until(&stream, 450.0);
         state
     }
@@ -5951,6 +5967,56 @@ mod alarm_tests {
         )
         .await;
         assert!(refused.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_door_shows_the_unit_the_gate_and_the_regime() {
+        // the flipped world: the doors carry the unit, the gate's two bars, the
+        // regime finding, and per relationship the hold flag and the excitation
+        let state = seeded().await;
+        let v = get_fit(State(state.clone()), Path(tender(N - 1)), fit_query("g"))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(v["alarm"]["unit"], "sigma_short");
+        assert_eq!(
+            v["alarm"]["gate"]["whiteness_ratio"].as_f64(),
+            Some(live_fit::WHITENESS_RATIO)
+        );
+        assert_eq!(
+            v["alarm"]["gate"]["mean_share"].as_f64(),
+            Some(live_fit::WHITENESS_MEAN_SHARE)
+        );
+        assert!(
+            v["alarm"]["regime"].is_object(),
+            "{:?}",
+            v["alarm"]["regime"]
+        );
+        let rels = v["fits"][0]["relationships"].as_array().unwrap();
+        let r0 = rels.iter().find(|r| r["dial_tender"] == tender(0)).unwrap();
+        assert_eq!(r0["cusum"]["gated"], false, "no jump: nothing held");
+        assert!(r0["cusum"]["excitation"].as_f64().unwrap() > 0.0);
+
+        // world 5 — the noise jump, no flip: every edge held, the gate says why,
+        // and the walk view aims nothing (the held edges never reach the latch)
+        let state = seeded_noise_jump().await;
+        let v = get_fit(State(state.clone()), Path(tender(N - 1)), fit_query("g"))
+            .await
+            .unwrap()
+            .0;
+        let rels = v["fits"][0]["relationships"].as_array().unwrap();
+        let r0 = rels.iter().find(|r| r["dial_tender"] == tender(0)).unwrap();
+        assert_eq!(r0["cusum"]["gated"], true);
+        assert!(
+            r0["cusum"]["gate"]
+                .as_str()
+                .unwrap()
+                .contains("noise regime changed"),
+            "{}",
+            r0["cusum"]["gate"]
+        );
+        let walk = walk_view(State(state.clone()), Path(tender(0)), walk_query("g")).await;
+        assert!(walk["aimed"].is_null(), "{:?}", walk["aimed"]);
     }
 
     #[tokio::test]

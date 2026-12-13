@@ -445,6 +445,16 @@ impl Cusum {
             None
         }
     }
+
+    /// The weighted update: the row's evidence `z` and its allowance `k·w` both scale
+    /// with the row's information `w` — a row without excitation (`w = 0`) adds
+    /// exactly nothing, and no row is skipped for being at rest. `update(z)` is
+    /// `update_weighted(z, 1.0)`.
+    #[cfg(test)]
+    pub fn update_weighted(&mut self, z: f64, w: f64) -> Option<Drift> {
+        let _ = (z, w); // the behaviour lands with the GREEN commit
+        todo!("the weighted CUSUM update: the evidence and the allowance scale with the row's information")
+    }
 }
 
 /// The in-control average run length of a standardized ONE-SIDED CUSUM, in samples —
@@ -1145,6 +1155,65 @@ mod tests {
             alarm.map(|(i, _)| i),
             Some(3),
             "a sustained 3σ move alarms on the fourth sample, upward"
+        );
+    }
+
+    #[test]
+    fn a_weighted_cusum_equals_the_plain_one_at_unit_weight_and_a_zero_weight_row_changes_nothing()
+    {
+        let (k, h) = (1.0, 5.0);
+        let zs = [0.4, -1.2, 2.0, -0.3, 0.9, -2.2, 1.1, -0.6, 1.9];
+        // unit weight: the weighted update IS the plain update — the same sums, the
+        // same crossings
+        let mut plain = Cusum::new(k, h);
+        let mut weighted = Cusum::new(k, h);
+        for &z in &zs {
+            assert_eq!(
+                plain.update(z),
+                weighted.update_weighted(z, 1.0),
+                "z {z}: the same feed, the same answer"
+            );
+            let (sp, sn) = plain.sums();
+            let (wp, wn) = weighted.sums();
+            assert!(
+                (sp - wp).abs() < 1e-12 && (sn - wn).abs() < 1e-12,
+                "z {z}: the sums diverged"
+            );
+        }
+        // a row without excitation: no evidence, no allowance, no crossing — and no
+        // trace on the sums
+        let mut a = Cusum::new(k, h);
+        let mut b = Cusum::new(k, h);
+        a.update(0.8);
+        b.update(0.8);
+        assert!(
+            b.update_weighted(0.0, 0.0).is_none(),
+            "a zero-weight row cannot cross"
+        );
+        let (sp, sn) = a.sums();
+        let (bp, bn) = b.sums();
+        assert!(
+            (sp - bp).abs() < 1e-12 && (sn - bn).abs() < 1e-12,
+            "the zero-weight row left no trace"
+        );
+        // the allowance scales with the weight: w = 2 pays a 2k allowance per row
+        let mut c = Cusum::new(k, h);
+        assert!(
+            c.update_weighted(4.0, 2.0).is_none(),
+            "2.0 of drift per row, under h"
+        );
+        assert!(c.update_weighted(4.0, 2.0).is_none());
+        assert!(
+            c.update_weighted(4.0, 2.0).is_some(),
+            "the drift is z − k·w = 2 per row: over h on the third row"
+        );
+        // the same z at unit weight drifts 3 per row and crosses sooner — the
+        // allowance is what the weight pays
+        let mut d = Cusum::new(k, h);
+        assert!(d.update_weighted(4.0, 1.0).is_none());
+        assert!(
+            d.update_weighted(4.0, 1.0).is_some(),
+            "3 per row: over h on the second row"
         );
     }
 }
