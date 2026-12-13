@@ -1161,9 +1161,19 @@ pub fn alarm_group(
                 || (mean_x2 > 0.0 && excitation_sq <= 1e-20 * mean_x2)
                 || (mean_x2 == 0.0 && excitation_sq <= 1e-20)
             {
-                todo!(
-                    "no excitation over the detection window: the dial did not move apart from the others"
-                )
+                // the dial did not move apart from the others over the detection
+                // window — at rest anywhere, or collinear: no score to feed, and
+                // saying so beats feeding silence
+                relationships.push(RelationshipAlarm {
+                    dial_tender: rel.dial_tender.clone(),
+                    dial_param: rel.dial_param.clone(),
+                    cusum: None,
+                    why: Some(
+                        "no excitation over the detection window: the dial did not move apart from the others"
+                            .to_string(),
+                    ),
+                });
+                continue;
             }
             let sqrt_s = excitation_sq.sqrt();
             let rows: Vec<Vec<f64>> = scored
