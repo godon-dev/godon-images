@@ -14,9 +14,9 @@
 //! the dial's own applied values in the round's two windows, must reproduce the round's
 //! shift within both bars — one line per receiver and channel (Room A's check 4).
 //!
-//! Nothing here moves a dial and nothing here writes: read-only on the buffers. The alarm
-//! (the CUSUM on the demodulated residual, the aimed round) and the murmur arrive in
-//! their own PRs.
+//! Nothing here moves a dial and nothing here writes: read-only on the buffers. The
+//! alarm (the CUSUM fed the score, the aimed round) and the murmur arrived and arrive
+//! in their own PRs.
 
 use std::collections::BTreeMap;
 
@@ -626,34 +626,59 @@ pub fn consistency(
     })
 }
 
-// ─── The alarm: the CUSUM on the demodulated residual ─────────────────────────
+// ─── The alarm: the CUSUM fed the score ────────────────────────────────────────
 //
-// Per relationship (listener ← dial): the residual of the listener's reading over
-// the DETECTION window — the last X seconds — against a REFERENCE fit, the fit over
-// the W seconds before it, DEMODULATED by the dial's own pattern (residual × the sign
-// of the dial's excursion from its center) and scaled by the relationship's own
-// scatter; a two-sided CUSUM (chain 0's) on that, k and h as derived above. A gain
-// change under a symmetric pattern leaves the raw residual's mean at zero and only
-// changes its energy; the demodulation — a lock-in — turns it into a sustained shift
-// the CUSUM sees. Samples where the dial's pattern is at its center carry no
-// information and are skipped, not fed as zeros.
+// Per relationship (listener ← dial): the input is the SCORE — the dial's own
+// movement the other moving dials do not explain, times the leftover. Concretely:
+// the dial's column fitted on every OTHER moving column (free, with an intercept)
+// over the scored detection rows — with no other columns the fit is the intercept
+// alone — its residual is x̃; the reading with this dial's REFERENCE share taken
+// out, re-fitted on the others the same way, its residual is r; the fed input is
+// z = x̃ · r / (σ · √S) with S = mean(x̃²) — a change on ANY other dial is
+// absorbed by the fits, never demodulated along. Every scoreable row is fed
+// through the weighted update: the row's evidence and its allowance both scale
+// with its information w = x̃²/S — a row at rest adds exactly nothing, and no row
+// is skipped for being at rest. Under no change z is white with scatter 1; under
+// a gain change Δg its mean is w·Δg·√S/σ — for a square murmur exactly Δg·a/σ.
+//
+// The unit σ is the REFERENCE window's own scatter (the fit's σ_short): it ends
+// where the detection window begins, so it is frozen by construction — a change
+// inside the detection window cannot move the unit the input is scaled by, while
+// a noise-regime change is followed within one reference window (σ_long would
+// take ~10 min).
+//
+// The regime gate: the fed input's scatter (z_sd) against the reference window's
+// own residual scatter measured the same way (f.rms / f.sigma_short — both in
+// units of σ; under a stable regime the two agree, autocorrelation inflating both
+// alike). Held while the input's scatter is beyond WHITENESS_RATIO times the
+// reference's AND its mean is under WHITENESS_MEAN_SHARE of it: the noise grew
+// while the mean stayed at zero — noise moved, not a dial (a true gain change
+// clears the mean share for every move past k). A held relationship's CUSUM is
+// computed and shown, but `crossings` skips it — the latch, the log line and
+// `aimed` never see it; the hold lasts exactly while the input is unwhite, and
+// the edges resume by themselves once the unit has followed. The σ_long/σ_short
+// ratio is the Regime finding, report-only — it holds nothing.
+//
+// Known limits, by design: (1) a gain change INSIDE a noise jump is held with
+// everything else — the map still re-estimates, that edge's alarm is lost for the
+// episode; (2) the hold needs the fed rows to see the new noise — about 5–10 s at
+// ~2.7 rows/s after a ×3 jump; (3) a jump smaller than ×1.8 rides the unit
+// un-held; (4) a sparse murmur pays about 1.3× the false-alarm budget the ARL
+// formula sizes (its increments' variance is 1 + k²·E[w²]) — the soak room
+// measures it; h is never bent.
 //
 // The reference window ends where the detection window begins, so the pre-change
 // samples inside the detection window are scored against a clean map and never
 // accumulate toward the wrong side; the fit's own sliding window (`fit_group`, the
-// map's RE-estimate) is left as it is — W bounds the re-estimate, never the detection.
-// A change the reference window has absorbed is silent: the map has re-estimated.
+// map's RE-estimate) is left as it is — W bounds the re-estimate, never the
+// detection. A change the reference window has absorbed is silent: the map has
+// re-estimated.
 //
-// The dial's center is measured, not known: the midhinge of its values over the
-// REFERENCE window alone (the midpoint of a symmetric two-level pattern whatever its
-// duty cycle between a quarter and three quarters, the rest of a sparse one or of a
-// dial mostly at rest with a round's push inside it), its spread the median of its
-// nonzero excursions from that center — what the murmur's ripple sets, never a
-// round's minority push. The detection window is left out of both: a dial that sits at
-// its center over it must read as exactly that, not pull the center toward itself. A
-// sample within a tenth of the spread is at the center and skipped. The own dial has
-// no CUSUM: the budget is shared over the cross relationships, and the own curve is
-// the rounds' business.
+// The dial's center — the midhinge of its values over the REFERENCE window alone —
+// and its loudest excursion survive only as the `aimed` fallback's rest and
+// amplitude when no curve knows better; neither is an input to the alarm. The own
+// dial has no CUSUM: the budget is shared over the cross relationships, and the
+// own curve is the rounds' business.
 //
 // The latch is fed by the walk view — polled by every tender at every idle trial;
 // `GET /fit` reads it and never writes it.
@@ -827,17 +852,9 @@ pub struct GroupAlarm {
     pub error: Option<String>,
 }
 
-/// A sample below this fraction of the dial's spread (its median nonzero excursion
-/// from the center) is at its center: skipped. The median excursion, not the loudest
-/// — a round's push inside the reference window must not raise the bar the murmur
-/// has to clear — and not the interquartile distance, which collapses to nothing for
-/// a pattern four parts to one and leaves a resting dial's jitter fed.
-const CENTER_FRACTION: f64 = 0.1;
-
-/// The quartiles of sorted values by nearest rank — (Q1, Q3): a pattern's center is
-/// their midpoint (the midhinge) — the center of a symmetric two-level pattern, of a
-/// sparse one, and of a dial mostly at rest with a round's push inside the window
-/// alike.
+/// The quartiles of sorted values by nearest rank — (Q1, Q3): their midpoint (the
+/// midhinge) is a pattern's center — the `aimed` fallback's rest, not an input to
+/// the alarm.
 fn quartiles(sorted: &[f64]) -> (f64, f64) {
     if sorted.is_empty() {
         return (f64::NAN, f64::NAN);
@@ -846,14 +863,14 @@ fn quartiles(sorted: &[f64]) -> (f64, f64) {
     (q(0.25), q(0.75))
 }
 
-/// One moving column of the reference fit, resampled on the detection rows, with its
-/// pattern's center and spread as the reference window saw it.
+/// One moving column of the reference fit, resampled on the detection rows, with
+/// the pattern's center as the reference window saw it — the `aimed` fallback's
+/// rest, nothing more.
 struct Moving {
     /// The dial's value at each detection timestamp; empty when the tender's rows do
     /// not carry the dial over them.
     values: Vec<f64>,
     center: f64,
-    spread: f64,
 }
 
 /// Evaluate the alarm for one listener against the group: the reference fit over the
@@ -952,30 +969,17 @@ pub fn alarm_group(
                 .map(|b| column_values(b.iter(), &rel.dial_param, &det_at))
                 .unwrap_or_default();
             // the dial's pattern as the REFERENCE window alone saw it (on the
-            // listener's timestamps): the center is its midhinge, the spread the
-            // median of its nonzero excursions from that center — never a round's
-            // minority push; the detection window is left out, so a dial at its center
-            // over it reads as exactly that
-            let mut seen: Vec<f64> = tbuf
+            // listener's timestamps): the center is its midhinge — the `aimed`
+            // fallback's rest; the detection window is left out. Not an input to
+            // the alarm.
+            let mut sorted: Vec<f64> = tbuf
                 .map(|b| column_values(b.iter(), &rel.dial_param, &reference_at))
                 .unwrap_or_default();
-            seen.retain(|v| v.is_finite());
-            let mut sorted = seen.clone();
+            sorted.retain(|v| v.is_finite());
             sorted.sort_by(f64::total_cmp);
             let (q1, q3) = quartiles(&sorted);
             let center = 0.5 * (q1 + q3);
-            let mut excursions: Vec<f64> = seen
-                .iter()
-                .map(|v| (v - center).abs())
-                .filter(|d| d.is_finite() && *d > 0.0)
-                .collect();
-            excursions.sort_by(f64::total_cmp);
-            let spread = stream_fit::median(&excursions);
-            Some(Moving {
-                values,
-                center,
-                spread,
-            })
+            Some(Moving { values, center })
         })
         .collect();
     let moving_idx: Vec<usize> = (0..columns.len())
@@ -1052,7 +1056,7 @@ pub fn alarm_group(
                 ));
                 continue;
             }
-            if !(f.sigma_long.is_finite() && f.sigma_long > 0.0) {
+            if !(f.sigma_short.is_finite() && f.sigma_short > 0.0) {
                 relationships.push(named(
                     None,
                     "the residual's scatter is zero: nothing to scale by",
@@ -1086,8 +1090,8 @@ pub fn alarm_group(
             // (free, with an intercept) over the scored rows — with no other
             // columns the fit is the intercept alone and x̃ = x − mean(x); x̃ is
             // that fit's residual, S its mean square, √S the excitation in dial
-            // units. The guard is live now; the feed below is still the old one
-            // until the behaviour commit.
+            // units. Every scored row is fed with this; nothing is skipped for
+            // being at rest.
             let x_col: Vec<f64> = scored.iter().map(|&i| m.values[i]).collect();
             let x_rows: Vec<Vec<f64>> = scored
                 .iter()
@@ -1157,9 +1161,11 @@ pub fn alarm_group(
                 }
             };
 
-            let threshold = CENTER_FRACTION * m.spread;
             let mut cusum = stream_fit::Cusum::new(k, h);
-            // the fed samples in order: (t, z, the partial residual, the dial's deviation)
+            // the fed samples in order: (t, z, the partial residual, the dial's
+            // partialled movement) — every scored row is fed; a row whose dial did
+            // not move apart from the others carries no evidence and pays no
+            // allowance
             let mut fed: Vec<(f64, f64, f64, f64)> = Vec::new();
             let (mut run_pos, mut run_neg) = (0usize, 0usize);
             let (mut crossings, mut excursion) = (0usize, 0.0f64);
@@ -1167,16 +1173,11 @@ pub fn alarm_group(
             let mut first_at: Option<(usize, Direction)> = None;
             let mut last_at: Option<usize> = None;
             for (si, &i) in scored.iter().enumerate() {
-                let dev = m.values[i] - m.center;
-                if !dev.is_finite() {
-                    continue;
-                }
-                excursion = excursion.max(dev.abs());
-                if dev.abs() < threshold || dev.signum() == 0.0 {
-                    continue; // at its center: no information, not fed as zero
-                }
+                excursion = excursion.max((m.values[i] - m.center).abs());
+                let xt = x_tilde[si];
                 let res = partial.residual[si];
-                let z = dev.signum() * res / f.sigma_long;
+                let z = xt * res / (f.sigma_short * sqrt_s);
+                let w = xt * xt / excitation_sq;
                 let (sp, sn) = cusum.sums();
                 if sp == 0.0 {
                     run_pos = fed.len();
@@ -1184,8 +1185,8 @@ pub fn alarm_group(
                 if sn == 0.0 {
                     run_neg = fed.len();
                 }
-                fed.push((det_at[i], z, res, dev));
-                if let Some(drift) = cusum.update(z) {
+                fed.push((det_at[i], z, res, xt));
+                if let Some(drift) = cusum.update_weighted(z, w) {
                     let direction = Direction::from(drift);
                     crossings += 1;
                     let run_start = if direction == Direction::Up {
@@ -1206,12 +1207,11 @@ pub fn alarm_group(
                 let run = &fed[since_idx..];
                 let n = run.len().max(1) as f64;
                 let dz = run.iter().map(|s| s.1).sum::<f64>() / n;
-                // the lock-in: the demodulated residual's mean over the run, per unit
-                // of the dial's mean excursion
-                let demod = run.iter().map(|s| s.3.signum() * s.2).sum::<f64>() / n;
-                let absdev = run.iter().map(|s| s.3.abs()).sum::<f64>() / n;
-                let gain_new = if absdev > 0.0 {
-                    gain_old + demod / absdev
+                // the run's gain change by least squares on the dial's own movement:
+                // the exact value the change implies, no centre in it
+                let denom: f64 = run.iter().map(|s| s.3 * s.3).sum();
+                let gain_new = if denom > 0.0 {
+                    gain_old + run.iter().map(|s| s.3 * s.2).sum::<f64>() / denom
                 } else {
                     f64::NAN
                 };
@@ -1229,7 +1229,7 @@ pub fn alarm_group(
                     gain_old,
                     bar: this.bar,
                     gain_new,
-                    sigma: f.sigma_long,
+                    sigma: f.sigma_short,
                     center: m.center,
                     excursion,
                     run_samples: run.len(),
@@ -1253,6 +1253,27 @@ pub fn alarm_group(
             } else {
                 f64::NAN
             };
+            // The regime gate, on the input where it bites: the fed input's scatter
+            // against the REFERENCE window's own residual scatter measured the same
+            // way (both in units of σ; under a stable regime the two agree,
+            // autocorrelation inflating both alike). Held while the input's noise
+            // grew and its mean stayed at zero — noise moved, not a dial; a true
+            // gain change never matches it, its |mean|/sd clearing the mean share
+            // for every move past k. A held relationship's CUSUM is computed and
+            // shown, but `crossings` skips it: the hold lasts exactly while the
+            // input is unwhite, and the edges resume by themselves once the unit
+            // (σ_short, one reference window) has followed.
+            let ref_sd = f.rms / f.sigma_short;
+            let ratio = z_sd / ref_sd;
+            let gated = z_sd.is_finite()
+                && z_mean.is_finite()
+                && ratio > WHITENESS_RATIO
+                && z_mean.abs() < WHITENESS_MEAN_SHARE * z_sd;
+            let gate = gated.then(|| {
+                format!(
+                    "noise regime changed: the input's scatter is {ratio:.2}× the reference's, its mean at {z_mean:+.2}σ"
+                )
+            });
             relationships.push(RelationshipAlarm {
                 dial_tender: rel.dial_tender.clone(),
                 dial_param: rel.dial_param.clone(),
@@ -1265,8 +1286,8 @@ pub fn alarm_group(
                     fed: fed.len(),
                     skipped,
                     crossings,
-                    gated: false,
-                    gate: None,
+                    gated,
+                    gate,
                     excitation: sqrt_s,
                     z_mean,
                     z_sd,
@@ -1293,12 +1314,18 @@ pub fn alarm_group(
     })
 }
 
-/// The crossings one evaluation found.
+/// The crossings one evaluation found. The gate holds: a gated relationship's
+/// crossings are withheld — the latch, the log line and `aimed` never see them.
 pub fn crossings(ga: &GroupAlarm) -> Vec<Alarm> {
     ga.fits
         .iter()
         .flat_map(|f| &f.relationships)
-        .filter_map(|r| r.cusum.as_ref().and_then(|c| c.last.clone()))
+        .filter_map(|r| {
+            r.cusum
+                .as_ref()
+                .filter(|c| !c.gated)
+                .and_then(|c| c.last.clone())
+        })
         .collect()
 }
 
@@ -1407,6 +1434,12 @@ pub fn view_with_alarms(
                 "hold_secs": hold_secs(wants),
                 "k": k,
                 "h": ga.params.map(|p| p.h),
+                "unit": "sigma_short",
+                "regime": ga.regime,
+                "gate": {
+                    "whiteness_ratio": ga.gate.0,
+                    "mean_share": ga.gate.1,
+                },
                 "error": ga.error,
             });
             if let Some(fits) = v["fits"].as_array_mut() {

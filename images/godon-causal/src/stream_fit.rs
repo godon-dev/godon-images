@@ -405,9 +405,9 @@ pub enum Drift {
 /// from the false-alarm budget by [`h_for_arl0`]. An episode speaks once: on crossing,
 /// the sum resets and the caller re-bases or aims a round.
 ///
-/// The input is the residual demodulated by the dial's pattern (see the module docs);
-/// samples where the dial's pattern is zero carry no information and are skipped by
-/// the caller, not fed as zeros.
+/// The caller feeds every scoreable row through [`Cusum::update_weighted`]: the row's
+/// evidence `z` and its allowance `k·w` both scale with the row's information `w` — a
+/// row at rest carries no evidence, pays no allowance, and is never skipped.
 #[derive(Debug, Clone)]
 pub struct Cusum {
     pub k: f64,
@@ -433,8 +433,16 @@ impl Cusum {
     }
 
     pub fn update(&mut self, z: f64) -> Option<Drift> {
-        self.s_pos = (self.s_pos + z - self.k).max(0.0);
-        self.s_neg = (self.s_neg + z + self.k).min(0.0);
+        self.update_weighted(z, 1.0)
+    }
+
+    /// The weighted update: the row's evidence `z` and its allowance `k·w` both scale
+    /// with the row's information `w` — a row without excitation (`w = 0`) adds
+    /// exactly nothing, and no row is skipped for being at rest. `update(z)` is
+    /// `update_weighted(z, 1.0)`.
+    pub fn update_weighted(&mut self, z: f64, w: f64) -> Option<Drift> {
+        self.s_pos = (self.s_pos + z - self.k * w).max(0.0);
+        self.s_neg = (self.s_neg + z + self.k * w).min(0.0);
         if self.s_pos > self.h {
             self.s_pos = 0.0;
             Some(Drift::Up)
@@ -444,16 +452,6 @@ impl Cusum {
         } else {
             None
         }
-    }
-
-    /// The weighted update: the row's evidence `z` and its allowance `k·w` both scale
-    /// with the row's information `w` — a row without excitation (`w = 0`) adds
-    /// exactly nothing, and no row is skipped for being at rest. `update(z)` is
-    /// `update_weighted(z, 1.0)`.
-    #[cfg(test)]
-    pub fn update_weighted(&mut self, z: f64, w: f64) -> Option<Drift> {
-        let _ = (z, w); // the behaviour lands with the GREEN commit
-        todo!("the weighted CUSUM update: the evidence and the allowance scale with the row's information")
     }
 }
 
