@@ -652,19 +652,19 @@ pub fn consistency(
 // units of σ; under a stable regime the two agree, autocorrelation inflating both
 // alike). The bars DERIVE from the circumstances at every evaluation — the
 // holder's catch: derive from circumstances the timings. The scatter bar is
-// 1 + GATE_Z·√(1/(2·n_eff) + 1/(2·n_ref_eff)), the mean-share bar
-// min(GATE_Z/√n_eff, k/√(1+k²)), with n_eff = fed·(1−ρ₁)/(1+ρ₁) the fed rows'
-// effective count and n_ref_eff the reference window's own — with few fed rows
-// the bars sit wide (two noisy rows prove nothing) and they tighten as the
-// window fills. Held while the input's scatter is beyond the scatter bar AND its
-// mean under the mean-share bar: the noise grew while the mean stayed at zero —
-// noise moved, not a dial (a true gain change of size k sits at k/√(1+k²), never
-// beneath it). A held relationship's CUSUM is computed and shown, but
-// `crossings` skips it — the latch, the log line and `aimed` never see it; the
-// hold lasts exactly while the input reads unwhite, and the edges resume by
-// themselves once the unit has followed. The gate reports secs_x2, the
-// engagement time a ×2 jump needs at the relationship's own rate. The
-// σ_long/σ_short ratio is the Regime finding, report-only — it holds nothing.
+// 1 + GATE_Z·√(1/(2·n_eff) + 1/(2·n_ref_eff)) with n_eff the WEIGHTS' effective
+// count — (Σw)²/Σw², AR(1)-discounted — the concentrated input's own sample
+// size; the mean-share bar is min(GATE_Z/√(fed·(1−ρ₁)/(1+ρ₁)), k/√(1+k²)), the
+// mean's error exactly 1/√n a row. Held while the input's scatter is beyond the
+// scatter bar AND its mean under the mean-share bar: the noise grew while the
+// mean stayed at zero — noise moved, not a dial (a true gain change of size k
+// sits at k/√(1+k²), never beneath it). A held relationship's CUSUM is computed
+// and shown, but `crossings` skips it — the latch, the log line and `aimed`
+// never see it; the hold lasts exactly while the input reads unwhite, and the
+// edges resume by themselves once the unit has followed. The gate reports
+// secs_x2, the engagement time a ×2 jump needs at the relationship's own rate,
+// and its own n_eff. The σ_long/σ_short ratio is the Regime finding,
+// report-only — it holds nothing.
 //
 // Known limits, by design: (1) a gain change INSIDE a noise jump is held with
 // everything else — the map still re-estimates, that edge's alarm is lost for the
@@ -730,15 +730,20 @@ pub struct Gate {
     pub ratio: f64,
     /// The fed input's mean over its scatter, signed — the hold reads its size.
     pub mean_share: f64,
-    /// The scatter bar: 1 + GATE_Z·√(1/(2·n_eff) + 1/(2·n_ref_eff)), with
-    /// n_eff = fed·(1−ρ₁)/(1+ρ₁) the fed rows' effective count and n_ref_eff the
-    /// reference window's own. Beyond it the input's noise — not a dial — has
-    /// moved.
+    /// The scatter bar: 1 + GATE_Z·√(1/(2·n_eff) + 1/(2·n_ref_eff)), with n_eff
+    /// the weights' effective count — (Σw)²/Σw², AR(1)-discounted — and n_ref_eff
+    /// the reference window's row count, AR(1)-discounted. Beyond it the input's
+    /// noise — not a dial — has moved.
     pub scatter_bar: f64,
-    /// The mean-share bar: min(GATE_Z/√n_eff, k/√(1+k²)). Beneath it the input's
-    /// mean reads zero; a true gain change of size k sits at k/√(1+k²), so a real
-    /// move never reads as noise.
+    /// The mean-share bar: min(GATE_Z/√(fed·(1−ρ₁)/(1+ρ₁)), k/√(1+k²)) — the
+    /// mean's error is exactly 1/√n a row (Σw = n), the AR(1) factor
+    /// discounting it. Beneath it the input's mean reads zero; a true gain
+    /// change of size k sits at k/√(1+k²), so a real move never reads as noise.
     pub mean_share_bar: f64,
+    /// The weights' effective count — (Σw)²/Σw² × the AR(1) factor: how many
+    /// rows the input's evidence really occupies. The concentrated input's own
+    /// sample size, and the scatter bar's.
+    pub n_eff: f64,
     /// The engagement time for a ×2 noise jump, in seconds:
     /// fed·(scatter_bar²−1)/(3·rate) — how long the hold needs to see the new
     /// noise at the relationship's own rate.
@@ -1206,6 +1211,8 @@ pub fn alarm_group(
             // not move apart from the others carries no evidence and pays no
             // allowance
             let mut fed: Vec<(f64, f64, f64, f64)> = Vec::new();
+            // the weights' second moment — the scatter bar's effective count
+            let mut sum_w_sq = 0.0f64;
             let (mut run_pos, mut run_neg) = (0usize, 0usize);
             let (mut crossings, mut excursion) = (0usize, 0.0f64);
             let mut first_since: Option<usize> = None;
@@ -1217,6 +1224,7 @@ pub fn alarm_group(
                 let res = partial.residual[si];
                 let z = xt * res / (f.sigma_short * sqrt_s);
                 let w = xt * xt / excitation_sq;
+                sum_w_sq += w * w;
                 let (sp, sn) = cusum.sums();
                 if sp == 0.0 {
                     run_pos = fed.len();
@@ -1294,24 +1302,31 @@ pub fn alarm_group(
             };
             // The regime gate, on the input where it bites — the bars DERIVED from
             // the circumstances at every evaluation (the holder's catch), GATE_Z
-            // the one set constant. The fed rows' effective count and the
-            // reference window's own (the residual's lag-1 autocorrelation
-            // discounting both alike) set how wide the bars sit: with few fed
-            // rows they are wide — two noisy rows prove nothing — and they
-            // tighten as the window fills. Held while the input's scatter is
-            // beyond the scatter bar AND its mean under the mean-share bar: the
-            // noise moved while the mean stayed at zero — not a dial (a true gain
-            // change of size k sits at k/√(1+k²), never beneath it). A held
-            // relationship's CUSUM is computed and shown, but `crossings` skips
-            // it; secs_x2 is the engagement time the hold needs for a ×2 jump.
+            // the one set constant. The scatter bar's sample size is the WEIGHTS'
+            // effective count — (Σw)²/Σw², AR(1)-discounted — the concentrated
+            // input's own: a feed whose evidence sits on few rows has a wide
+            // scatter estimate, and the bar knows it. The mean-share bar stays on
+            // the row count (Σw = n makes the mean's error exactly 1/√n a row),
+            // AR(1)-discounted. Held while the input's scatter is beyond the
+            // scatter bar AND its mean under the mean-share bar: the noise moved
+            // while the mean stayed at zero — not a dial (a true gain change of
+            // size k sits at k/√(1+k²), never beneath it). A held relationship's
+            // CUSUM is computed and shown, but `crossings` skips it; secs_x2 is
+            // the engagement time the hold needs for a ×2 jump.
             let whiten = (1.0 - f.rho1) / (1.0 + f.rho1);
-            let n_eff = fed.len() as f64 * whiten;
+            let n_exc = if sum_w_sq > 0.0 {
+                fed.len() as f64 * fed.len() as f64 / sum_w_sq
+            } else {
+                0.0
+            };
+            let n_eff = n_exc * whiten;
             let n_ref_eff = f.n as f64 * whiten;
             let scatter_bar = 1.0 + GATE_Z * (1.0 / (2.0 * n_eff) + 1.0 / (2.0 * n_ref_eff)).sqrt();
-            let mean_share_bar = (GATE_Z / n_eff.sqrt()).min(k / (1.0 + k * k).sqrt());
             let mean_share = z_mean / z_sd;
             let ref_sd = f.rms / f.sigma_short;
             let ratio = z_sd / ref_sd;
+            let mean_share_bar =
+                (GATE_Z / (fed.len() as f64 * whiten).sqrt()).min(k / (1.0 + k * k).sqrt());
             let held =
                 ratio.is_finite() && ratio > scatter_bar && mean_share.abs() < mean_share_bar;
             let secs_x2 = if params.rate > 0.0 {
@@ -1325,6 +1340,7 @@ pub fn alarm_group(
                 scatter_bar,
                 mean_share_bar,
                 secs_x2,
+                n_eff,
                 held,
             };
             relationships.push(RelationshipAlarm {
@@ -2432,16 +2448,13 @@ mod tests {
                             // reached h; the input itself is white: its mean near zero,
                             // its scatter near one
                             assert!(c.s_pos < c.h && c.s_neg > -c.h);
-                            // five standard errors of a white mean. The input's
-                            // sample scatter is a diagnostic, not an assert: under
-                            // the weighted feed it sits where its concentration
-                            // puts it — 0.5016 (sparse dial, now 208, fed 76),
-                            // 0.5886 (square dial, now 220, fed 78), 1.4120 (now
-                            // 240, fed 85) — and a fixed band minted false alarms
-                            // in CI, the very thing the gate fights. Whiteness is
-                            // witnessed by the outcomes: the mean here, the gate
-                            // never held, the sums never at h, the crossing
-                            // budget below.
+                            // five standard errors of a white mean; and the input's
+                            // scatter at one within a band its OWN concentration
+                            // sets — 0.7·GATE_Z/√n_eff on the weights' effective
+                            // count the gate carries. The band saw the weighted
+                            // feed's truth: 0.5016 for the sparse dial (its n_eff
+                            // ≈ 9), 0.5886 and 1.4120 for square dials, and a
+                            // fixed band around one failed on each in turn.
                             let five = 5.0 / (c.fed.max(1) as f64).sqrt();
                             assert!(
                                 c.z_mean.abs() < five,
@@ -2450,6 +2463,14 @@ mod tests {
                                 r.dial_tender,
                                 c.fed,
                                 c.z_mean
+                            );
+                            assert!(
+                                (c.z_sd - 1.0).abs() < 0.7 * GATE_Z / c.gate.n_eff.sqrt(),
+                                "now {now}: {} <- {} z_sd {} at n_eff {}",
+                                l,
+                                r.dial_tender,
+                                c.z_sd,
+                                c.gate.n_eff
                             );
                         }
                     }
