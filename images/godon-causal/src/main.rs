@@ -5972,10 +5972,11 @@ mod alarm_tests {
 
     #[tokio::test]
     async fn the_door_shows_the_unit_the_gate_and_the_regime() {
-        // the flipped world: the doors carry the unit, the gate's two bars (the
-        // scatter bar and the lean bar) with the lean itself, the regime finding
-        // with its bar, the state's scale band, and per relationship the hold
-        // flag and the excitation — and the mean share is gone
+        // the flipped world: the doors carry the unit, the gate's bars (the
+        // scatter bar and the t bar) with the move's t and the window's own
+        // noise scale, the regime finding with its bar, the state's scale band,
+        // and per relationship the hold flag and the excitation — and the mean
+        // share and the lean are gone
         let state = seeded().await;
         let v = get_fit(State(state.clone()), Path(tender(N - 1)), fit_query("g"))
             .await
@@ -6002,10 +6003,12 @@ mod alarm_tests {
         assert!(r0["cusum"]["excitation"].as_f64().unwrap() > 0.0);
         for key in [
             "ratio",
-            "lean",
+            "t",
+            "t_bar",
+            "sigma_hat",
             "scatter_bar",
-            "lean_bar",
             "n_eff",
+            "n_rows_eff",
             "secs_x2",
         ] {
             assert!(
@@ -6014,7 +6017,7 @@ mod alarm_tests {
                 r0["cusum"]["gate"]
             );
         }
-        for key in ["mean_share", "mean_share_bar"] {
+        for key in ["mean_share", "mean_share_bar", "lean", "lean_bar"] {
             assert!(
                 r0["cusum"]["gate"].get(key).is_none(),
                 "gate.{key} survives: {}",
@@ -6024,16 +6027,17 @@ mod alarm_tests {
         for key in ["band_centre", "band_half"] {
             assert!(r0["cusum"][key].is_number(), "cusum.{key}: {}", r0["cusum"]);
         }
-        let lean = r0["cusum"]["gate"]["lean"].as_f64().unwrap();
-        let lean_bar = r0["cusum"]["gate"]["lean_bar"].as_f64().unwrap();
+        let t = r0["cusum"]["gate"]["t"].as_f64().unwrap();
+        let t_bar = r0["cusum"]["gate"]["t_bar"].as_f64().unwrap();
         assert!(
-            lean.abs() > lean_bar,
-            "the moved edge leans past the bar: {lean} vs {lean_bar}"
+            t.abs() > t_bar,
+            "the moved edge's t clears the bar: {t} vs {t_bar}"
         );
 
         // world 5 — the noise jump, no flip: every edge held (the numbers say
-        // why — wide, and leaning nowhere), and the walk view aims nothing (the
-        // held edges never reach the latch)
+        // why — wide, and the mean within five standard errors of the current
+        // noise), and the walk view aims nothing (the held edges never reach
+        // the latch)
         let state = seeded_noise_jump().await;
         let v = get_fit(State(state.clone()), Path(tender(N - 1)), fit_query("g"))
             .await
@@ -6049,10 +6053,16 @@ mod alarm_tests {
             r0["cusum"]["gate"]
         );
         assert!(
-            r0["cusum"]["gate"]["lean"].as_f64().unwrap().abs()
-                < r0["cusum"]["gate"]["lean_bar"].as_f64().unwrap(),
-            "noise leans nowhere: {}",
+            r0["cusum"]["gate"]["t"].as_f64().unwrap().abs()
+                < r0["cusum"]["gate"]["t_bar"].as_f64().unwrap(),
+            "noise is within the bar: {}",
             r0["cusum"]["gate"]
+        );
+        // the window's own noise scale reads the jump: ≈ 3 against the unit
+        let sigma_hat = r0["cusum"]["gate"]["sigma_hat"].as_f64().unwrap();
+        assert!(
+            (sigma_hat - 3.0).abs() < 1.0,
+            "σ̂ {sigma_hat} under a ×3 jump"
         );
         assert!(r0["cusum"]["gate"]["secs_x2"].as_f64().unwrap() > 0.0);
         let walk = walk_view(State(state.clone()), Path(tender(0)), walk_query("g")).await;

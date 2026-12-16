@@ -661,40 +661,57 @@ pub fn consistency(
 // The regime gate: the fed input's scatter (z_sd) against the reference window's
 // own residual scatter measured the same way (f.rms / f.sigma_short — both in
 // units of σ; under a stable regime the two agree, autocorrelation inflating both
-// alike), and its LEAN — Σz/√(Σz²), how much of the input's magnitude points one
-// way. The bars DERIVE from the circumstances at every evaluation — the holder's
-// catch: derive from circumstances the timings. The scatter bar is
-// 1 + GATE_Z·√(1/(2·n_eff) + 1/(2·n_ref_eff)) with n_eff the WEIGHTS' effective
-// count — (Σw)²/Σw², AR(1)-discounted — the concentrated input's own sample
-// size; the lean bar is √(2/π) + GATE_Z·√(0.363/n_rows_eff + 0.08/n_eff): white
-// noise leans √(2/π) whatever the weights (Σz's variance is n — the first term
-// is on the ROW count), and the error of √(Σz²) is on the weights' n_eff. Held
-// while the input's scatter is beyond the scatter bar AND it does not lean: the
-// noise grew while nothing pointed one way — noise moved, not a dial. A move's
-// magnitude is one-directional and leans with √(f·n): the bench's 2.8σ move
-// reads ≈ 8 on a dense dial and ≈ 3 on a 1-in-9 dial, against a bar of ≈ 1.2–1.4.
-// A held relationship's CUSUM is computed and shown, but `crossings` skips it —
+// alike), and the MOVE's t. The score's model is z_i = μ·w_i + noise of variance
+// c·w_i: a move is μ ≠ 0, a noise-regime change is c ≠ 1. The bars DERIVE from
+// the circumstances at every evaluation — the holder's catch: derive from
+// circumstances the timings. The scatter bar is 1 + GATE_Z·√(1/(2·n_eff) +
+// 1/(2·n_ref_eff)) with n_eff the WEIGHTS' effective count — (Σw)²/Σw²,
+// AR(1)-discounted — the concentrated input's own sample size. The t is the
+// input's mean per unit excitation (z_mean — Σz/Σw, and Σw = n: the CUSUM's own
+// currency, comparable to k) over its standard error: t = z_mean·√n_rows_eff/σ̂,
+// with σ̂² = Σ(z_i − z_mean·w_i)²/w_i / n the residual scatter around the fitted
+// mean — the current regime's c, read from the window itself, every row one
+// unit-scale term whatever its weight. The t bar is the Student-t quantile at
+// the normal's GATE_Z level for ν = n_rows_eff − 1 degrees of freedom,
+// GATE_Z + (GATE_Z³ + GATE_Z)/(4ν) ≈ 5.41 on the bench. Held while the input's
+// scatter is beyond the scatter bar AND |t| < t_bar: the noise grew while the
+// mean stayed within five standard errors of the CURRENT noise — noise moved,
+// not a dial. Because σ̂ is estimated from the same window, a jump's scale
+// cancels in the t: under no move t ≈ N(0,1) through a ×3 jump as through none,
+// and a move's own footprint — the model's mean — never inflates σ̂. A move
+// therefore reads its size in σ units per unit excitation times √n_rows_eff: the
+// bench's 2.8σ move reads ≈ 25 on a dense dial and ≈ 25 on a 1-in-9 dial at the
+// same amplitude in the CUSUM's currency (≈ 7 at the dense dial's amplitude —
+// the sparse dial's excitation is smaller by √f), against a bar of ≈ 5.4. A
+// held relationship's CUSUM is computed and shown, but `crossings` skips it —
 // the latch, the log line and `aimed` never see it; the hold lasts exactly while
 // the input reads unwhite, and the edges resume by themselves once the unit has
 // followed. The gate reports secs_x2, the engagement time a ×2 jump needs at the
-// relationship's own rate, and its own n_eff. The long window's UNFLOORED scatter
-// against the reference window's own is the Regime finding, report-only — it
-// holds nothing. The state also carries the long room's scale band for z_sd —
-// its centre (the two fits' degrees of freedom) and the half-width of its two
-// errors — so the check under no change reads the numbers, never a bare factor.
+// relationship's own rate, its own n_eff, σ̂ and the t's ν (n_rows_eff). The long
+// window's UNFLOORED scatter against the reference window's own is the Regime
+// finding, report-only — it holds nothing. The state also carries the long
+// room's scale band for z_sd — its centre (the two fits' degrees of freedom) and
+// the half-width of its two errors — so the check under no change reads the
+// numbers, never a bare factor.
 //
-// Known limits, by design: (1) inside a noise jump the hold takes what does not
-// lean — the noise, and a move so small that the CUSUM could not trip on it
-// under k anyway (|lean| under the bar is ≈ 0.13σ a row on a dense dial, ≈ 0.5σ
-// on the excited rows of a 1-in-9 dial); a move near k or beyond leans through
-// the jump, dense or concentrated, its dz inflated by the stale unit until the
-// unit follows. (The mean share this replaces collapsed to ≈ √f on a
+// Known limits, by design: (1) inside a noise jump the hold takes what the t
+// cannot tell from noise — a move whose size per unit excitation is under
+// GATE_Z standard errors of the CURRENT noise (at a ×3 jump, on a 1-in-9 dial
+// at the dense dial's amplitude, a 2.8σ-sized move reads t ≈ 2.4: honestly held,
+// for no statistic separates it from the static); a move past the bar leans
+// through the jump, dense or concentrated, its dz inflated by the stale unit
+// until the unit follows. Outside a jump nothing is held — the scatter bar is
+// not cleared. (The mean share the gate read before collapsed to ≈ √f on a
 // concentrated dial — the resting rows carry z ≈ 0, noise included — and held
-// every tripping move there: the review's major on PR 2c, cured in PR 2d.) (2)
-// the hold needs the fed rows to see the new noise — secs_x2, about 10 s at
-// ~2.7 rows/s for a ×2 jump; (3) a jump that never clears the scatter bar rides
-// the unit un-held; (4) a concentrated window pays more false-alarm budget than
-// the ARL formula sizes — the soak room measures it; h is never bent.
+// every tripping move there in every regime: the review's major on PR 2c. The
+// lean tried next did not concentrate — its noise kept sd ≈ 0.6 at every n —
+// so no 5-SE bar held noise and released a sparse dial's move at once: CI's
+// numbers, PR 2d. The t cures both: the move is the model's mean, the noise its
+// residual.) (2) the hold needs the fed rows to see the new noise — secs_x2,
+// about 10 s at ~2.7 rows/s for a ×2 jump; (3) a jump that never clears the
+// scatter bar rides the unit un-held; (4) a concentrated window pays more
+// false-alarm budget than the ARL formula sizes — the soak room measures it;
+// h is never bent.
 //
 // The reference window ends where the detection window begins, so the pre-change
 // samples inside the detection window are scored against a clean map and never
@@ -755,34 +772,53 @@ pub struct Gate {
     /// The fed input's scatter against the reference window's own residual
     /// scatter, both in units of σ: z_sd / (f.rms / f.sigma_short).
     pub ratio: f64,
-    /// The fed input's LEAN, Σz/√(Σz²), signed — how much of the input's
-    /// magnitude points one way. White noise leans √(2/π) ≈ 0.80 whatever the
-    /// weights (Σz's variance is n: Σw = n); a move's magnitude leans with
-    /// √(f·n) — the bench's 2.8σ move on a 1-in-9 dial reads ≈ 3.0. NaN when the
-    /// input has no scatter — then not held, and the relationship says why.
-    pub lean: f64,
+    /// The move's t: the input's mean per unit excitation — z_mean = Σz/Σw, and
+    /// Σw = n — over its own standard error, z_mean·√n_rows_eff/σ̂, with σ̂² the
+    /// residual scatter around the FITTED mean, Σ(z_i − z_mean·w_i)²/w_i / n
+    /// over the rows with w_i > 0. The score's own model is z_i = μ·w_i + noise
+    /// of variance c·w_i: a move is μ ≠ 0, a noise-regime change is c ≠ 1. The
+    /// move's footprint is modelled, not counted as scatter — so a 7σ push on
+    /// nine rows of a 1-in-9 dial does not inflate its own noise estimate (the
+    /// mean share's and the lean's fault). Under no move t ≈ N(0,1) whatever c
+    /// — the jump's scale cancels in σ̂ — and whatever the weights: every row's
+    /// (z_i − μw_i)²/w_i is one unit-scale term, so σ̂² pools the whole window.
+    /// A move's t is its size in the CUSUM's own currency (μ, comparable to k)
+    /// times √n_rows_eff over σ̂. NaN with neither residual noise nor mean
+    /// (nothing to read); ±∞ with a mean and no residual noise (a noiseless
+    /// one-directional input — never held).
+    pub t: f64,
+    /// The t bar: the Student-t quantile at the normal's GATE_Z level for
+    /// ν = n_rows_eff − 1 degrees of freedom (Cornish–Fisher, first order):
+    /// GATE_Z + (GATE_Z³ + GATE_Z)/(4ν) — ≈ 5.41 on the bench; +∞ when ν ≤ 0
+    /// (two rows prove nothing). Held when ratio > scatter_bar AND |t| < t_bar:
+    /// the input is wide and its mean is under GATE_Z standard errors of the
+    /// CURRENT noise — noise moved, not a dial. Inside a jump only a move that
+    /// small is held with it, and no statistic could tell that move from noise.
+    pub t_bar: f64,
+    /// The input's own noise scale around its fitted mean, in units of σ — the
+    /// current regime's c (≈ 1 when the unit is right, ≈ 3 under a ×3 jump),
+    /// read from the window's own residuals.
+    pub sigma_hat: f64,
     /// The scatter bar: 1 + GATE_Z·√(1/(2·n_eff) + 1/(2·n_ref_eff)), with n_eff
     /// the weights' effective count — (Σw)²/Σw², AR(1)-discounted — and n_ref_eff
     /// the reference window's row count, AR(1)-discounted. Beyond it the input's
     /// noise — not a dial — has moved.
     pub scatter_bar: f64,
-    /// The lean bar: √(2/π) + GATE_Z·√(0.363/n_rows_eff + 0.08/n_eff) — the
-    /// scatter of |Σz|/√n (its variance 1 − 2/π = 0.363, on the ROW count,
-    /// AR(1)-discounted, because Σz's variance is n whatever the weights: only
-    /// one row in nine carries a sparse dial's evidence, and |Σz| knows it not)
-    /// plus the error of √(Σz²) on the weights' effective count. Beyond it the
-    /// input leans — a dial moved; beneath it, with the scatter up, noise moved.
-    pub lean_bar: f64,
     /// The weights' effective count — (Σw)²/Σw² × the AR(1) factor: how many
     /// rows the input's evidence really occupies. The concentrated input's own
     /// sample size, and the scatter bar's.
     pub n_eff: f64,
+    /// The AR(1)-discounted row count, fed·(1−ρ₁)/(1+ρ₁): the t's degrees of
+    /// freedom (less one) — Σz's scatter and σ̂²'s both sit on it, whatever the
+    /// weights.
+    pub n_rows_eff: f64,
     /// The engagement time for a ×2 noise jump, in seconds:
     /// fed·(scatter_bar²−1)/(3·rate) — how long the hold needs to see the new
     /// noise at the relationship's own rate.
     pub secs_x2: f64,
-    /// True when ratio > scatter_bar and |lean| < lean_bar: the input is wide
-    /// AND does not lean — the noise moved while nothing pointed one way.
+    /// True when ratio > scatter_bar and |t| < t_bar: the input is wide AND its
+    /// mean is within GATE_Z standard errors of zero — the noise moved while no
+    /// move shows through it.
     pub held: bool,
 }
 
@@ -874,7 +910,10 @@ pub struct CusumState {
     pub excitation: f64,
     /// The fed input's mean and scatter, in units of the alarm's σ — white under
     /// no change (the mean near zero, the scatter near one); a biased or inflated
-    /// input shows here before any crossing does.
+    /// input shows here before any crossing does. The mean is also the move per
+    /// unit excitation, Σz/Σw with Σw = n — the CUSUM's own currency, comparable
+    /// to k: under k the CUSUM's drift points away from crossing, whatever the
+    /// gate says.
     pub z_mean: f64,
     pub z_sd: f64,
     /// The long room's scale band for z_sd — the numbers the check reads, never
@@ -1353,22 +1392,26 @@ pub fn alarm_group(
             // effective count — (Σw)²/Σw², AR(1)-discounted — the concentrated
             // input's own: a feed whose evidence sits on few rows has a wide
             // scatter estimate, and the bar knows it. The shape statistic is the
-            // LEAN, Σz/√(Σz²): how much of the input's magnitude points one way.
-            // White noise leans √(2/π) ≈ 0.80 whatever the weights — Σz's variance
-            // is n, so the first error term is on the ROW count; only √(Σz²) sits
-            // on the weights' n_eff — and a move's magnitude is one-directional:
-            // it leans with √(f·n), the bench's 2.8σ move on a 1-in-9 dial ≈ 3.0.
-            // Held while the input's scatter is beyond the scatter bar AND it does
-            // not lean: wide noise with nothing pointing one way — noise moved, not
-            // a dial. The mean share this replaces (z_mean/z_sd) collapsed to ≈ √f
-            // on a concentrated dial — a resting row carries x̃ ≈ 0 and so z ≈ 0,
-            // its noise included — and held every tripping move there, the deeper
-            // the more surely (the review's major, PR 2c). A held relationship's
-            // CUSUM is computed and shown, but `crossings` skips it; secs_x2 is
-            // the engagement time the hold needs for a ×2 jump. The long room's
-            // scale band rides the state — the centre the two fits' degrees of
-            // freedom put under z_sd and the half-width of its two errors — so
-            // the check reads the numbers, never a bare factor.
+            // move's t: the input's mean per unit excitation (z_mean — Σz/Σw,
+            // and Σw = n: the CUSUM's own currency, comparable to k) over its
+            // standard error, with σ̂² the residual scatter around the FITTED
+            // mean. The score's model is z_i = μ·w_i + noise of variance c·w_i:
+            // a move is μ, a regime change is c, and the t tests μ = 0 against c
+            // estimated from the same window — so a jump's scale cancels, a
+            // sparse dial's evidence pools with its rest, and a move's own
+            // footprint never inflates its noise. (The mean share this replaces
+            // collapsed to ≈ √f on a concentrated dial — the resting rows carry
+            // z ≈ 0 — and the lean that replaced it did not concentrate: its
+            // noise kept sd ≈ 0.6 at every n, so no 5-SE bar held noise and
+            // released a 1-in-9 dial's move at once. CI's numbers, PR 2d.) Held
+            // while the input's scatter is beyond the scatter bar AND |t| < t_bar
+            // — wide, and the mean under GATE_Z standard errors of the CURRENT
+            // noise. A held relationship's CUSUM is computed and shown, but
+            // `crossings` skips it; secs_x2 is the engagement time the hold
+            // needs for a ×2 jump. The long room's scale band rides the state —
+            // the centre the two fits' degrees of freedom put under z_sd and the
+            // half-width of its two errors — so the check reads the numbers,
+            // never a bare factor.
             let whiten = (1.0 - f.rho1) / (1.0 + f.rho1);
             let n_exc = if sum_w_sq > 0.0 {
                 fed.len() as f64 * fed.len() as f64 / sum_w_sq
@@ -1380,10 +1423,10 @@ pub fn alarm_group(
             let scatter_bar = 1.0 + GATE_Z * (1.0 / (2.0 * n_eff) + 1.0 / (2.0 * n_ref_eff)).sqrt();
             let ref_sd = f.rms / f.sigma_short;
             let ratio = z_sd / ref_sd;
-            let lean = lean_of(&zs);
             let n_rows_eff = fed.len() as f64 * whiten;
-            let lean_bar = lean_bar_of(n_rows_eff, n_eff);
-            let held = ratio.is_finite() && ratio > scatter_bar && lean.abs() < lean_bar;
+            let (t, sigma_hat) = t_of(&fed, excitation_sq, z_mean, n_rows_eff);
+            let t_bar = t_bar_of(n_rows_eff);
+            let held = ratio.is_finite() && ratio > scatter_bar && t.abs() < t_bar;
             let secs_x2 = if params.rate > 0.0 {
                 fed.len() as f64 * (scatter_bar * scatter_bar - 1.0) / (3.0 * params.rate)
             } else {
@@ -1393,11 +1436,13 @@ pub fn alarm_group(
             let band_half = band_half_of(n_eff, n_ref_eff);
             let gate_read = Gate {
                 ratio,
-                lean,
+                t,
+                t_bar,
+                sigma_hat,
                 scatter_bar,
-                lean_bar,
-                secs_x2,
                 n_eff,
+                n_rows_eff,
+                secs_x2,
                 held,
             };
             relationships.push(RelationshipAlarm {
@@ -1420,8 +1465,8 @@ pub fn alarm_group(
                     band_half,
                     last,
                 }),
-                why: (!lean.is_finite()).then(|| {
-                    "the fed input has no scatter: nothing for the gate to read — not held"
+                why: t.is_nan().then(|| {
+                    "the input has neither residual noise nor a mean: nothing for the t to read — not held"
                         .to_string()
                 }),
             });
@@ -1444,25 +1489,35 @@ pub fn alarm_group(
     })
 }
 
-/// The fed input's lean — Σz/√(Σz²), signed: how much of the input's magnitude
-/// points one way. White noise leans √(2/π) ≈ 0.80 in expectation whatever the
-/// weights (Σz's variance is n: Σw = n); a move's magnitude is one-directional
-/// and leans with √(f·n). NaN when the input has no scatter (every z zero) —
-/// then the gate cannot hold, and the relationship says why.
-fn lean_of(zs: &[f64]) -> f64 {
-    let a: f64 = zs.iter().sum();
-    let q: f64 = zs.iter().map(|z| z * z).sum();
-    a / q.sqrt()
+/// The move's t and the input's own noise scale. The score's model is z_i =
+/// μ·w_i + noise of variance c·w_i (z_i = x̃_i·r_i/(σ√S), so the noise in r_i
+/// scales with x̃_i): a move is μ ≠ 0, a noise-regime change is c ≠ 1. The
+/// weighted least-squares estimate of μ is Σz/Σw = z_mean (Σw = n), of variance
+/// c/n; σ̂² = Σ(z_i − z_mean·w_i)²/w_i / n over the rows with w_i > 0 is the
+/// pooled estimate of c — every row contributes one unit-scale term, whatever
+/// its weight. t = z_mean·√n_rows_eff/σ̂ (the AR(1) factor on the row count:
+/// Σz's scatter and σ̂²'s both sit on it). Under no move t ≈ N(0,1) whatever c
+/// and whatever the weights; the move's footprint, being the model's own mean,
+/// never inflates σ̂. Returns (t, σ̂); t is NaN when σ̂ = 0 and z_mean = 0,
+/// ±∞ when σ̂ = 0 and z_mean ≠ 0.
+fn t_of(
+    fed: &[(f64, f64, f64, f64)],
+    excitation_sq: f64,
+    z_mean: f64,
+    n_rows_eff: f64,
+) -> (f64, f64) {
+    let _ = (fed, excitation_sq, z_mean, n_rows_eff);
+    todo!("the move's t and σ̂")
 }
 
-/// The lean bar: √(2/π) + GATE_Z·√(0.363/n_rows_eff + 0.08/n_eff). The first
-/// error term is |Σz|'s own scatter around its expectation — variance
-/// 1 − 2/π = 0.363 — on the ROW count (AR(1)-discounted), because Σz's variance
-/// is n whatever the weights: a sparse dial's evidence sits on one row in nine
-/// and |Σz| knows it not. The second is the error of √(Σz²) as the scale, on the
-/// weights' effective count.
-fn lean_bar_of(n_rows_eff: f64, n_eff: f64) -> f64 {
-    (2.0 / std::f64::consts::PI).sqrt() + GATE_Z * (0.363 / n_rows_eff + 0.08 / n_eff).sqrt()
+/// The t bar: the Student-t quantile at the normal's GATE_Z level for
+/// ν = n_rows_eff − 1 degrees of freedom — Cornish–Fisher to first order,
+/// GATE_Z + (GATE_Z³ + GATE_Z)/(4ν): ≈ 5.41 on the bench (ν ≈ 79), wider on
+/// short windows, +∞ when ν ≤ 0. So the hold's false-release probability stays
+/// at the normal's five-standard-error level whatever the window's length.
+fn t_bar_of(n_rows_eff: f64) -> f64 {
+    let _ = n_rows_eff;
+    todo!("the t bar")
 }
 
 /// The long room's scale band — its centre: √(((n − p_det)/n)·(n_ref/(n_ref −
@@ -2526,7 +2581,9 @@ mod tests {
                                 l, r.dial_tender, c.gate
                             );
                             assert!(
-                                c.gate.scatter_bar > 1.0 && c.gate.lean_bar > 0.0,
+                                c.gate.scatter_bar > 1.0
+                                    && c.gate.t_bar > 0.0
+                                    && c.gate.t_bar.is_finite(),
                                 "now {now}: {} <- {} bars {:?}",
                                 l,
                                 r.dial_tender,
@@ -3053,8 +3110,8 @@ mod tests {
             moved.gate
         );
         assert!(
-            moved.gate.lean.abs() > moved.gate.lean_bar,
-            "the move must lean past the bar: {:?}",
+            moved.gate.t.abs() > moved.gate.t_bar,
+            "the move's t must clear the bar: {:?}",
             moved.gate
         );
         let a = moved
@@ -3099,13 +3156,21 @@ mod tests {
         // move's own footprint was all the input's scatter and its mean share
         // collapsed to ≈ √f: the old gate's exact signature of noise, and every
         // tripping move on such a dial was held, the deeper the more surely. The
-        // lean reads the move's one-directional magnitude whatever the weights:
-        // not held, with or without a noise jump, and the CUSUM crosses within X;
+        // move's t models the footprint instead of counting it as scatter: not
+        // held, with or without a noise jump, and the CUSUM crosses within X;
         // the other relationships on that listener stay silent (the leak's cure).
+        //
+        // The amplitude is 6.4, not the dense dial's 2: the sparse dial's move in
+        // the weighted CUSUM's currency is μ = Δg·√S/σ = 0.44·δ — at δ = 2 that
+        // is 0.88, UNDER k = 1, so the CUSUM's own drift points AWAY from crossing
+        // and a crossing there is the window's noise (the first run's 426.4 was);
+        // at 6.4 it is 2.8, the dense dial's own size, and the crossing is the
+        // move's. (A sparse dial's murmur amplitude is PR 4's derivation:
+        // δ ≥ k·σ/(gain·√(f·n)) for the CUSUM to trip on a move of k.)
         for noise_from in [None, Some((420.0, 3.0))] {
             let (full, _) = fly_world_noise(
                 &World::mesh(),
-                2.0,
+                6.4,
                 456.0,
                 None,
                 Some(420.0),
@@ -3119,8 +3184,16 @@ mod tests {
             assert!(ga.error.is_none(), "{:?}", ga.error);
             let c = cusum_of(&ga, &tender(0));
             eprintln!(
-                "noise_from {noise_from:?}: lean {:.3} lean_bar {:.3} ratio {:.3} scatter_bar {:.3} n_eff {:.1} fed {}",
-                c.gate.lean, c.gate.lean_bar, c.gate.ratio, c.gate.scatter_bar, c.gate.n_eff, c.fed
+                "noise_from {noise_from:?}: t {:.2} t_bar {:.2} sigma_hat {:.2} z_mean {:.3} ratio {:.2} scatter_bar {:.2} n_eff {:.1} n_rows_eff {:.0} fed {}",
+                c.gate.t,
+                c.gate.t_bar,
+                c.gate.sigma_hat,
+                c.z_mean,
+                c.gate.ratio,
+                c.gate.scatter_bar,
+                c.gate.n_eff,
+                c.gate.n_rows_eff,
+                c.fed
             );
             assert!(
                 !c.gate.held,
@@ -3128,16 +3201,33 @@ mod tests {
                 c.gate
             );
             assert!(
-                c.gate.lean.abs() >= c.gate.lean_bar,
-                "noise_from {noise_from:?}: lean {:.3} vs bar {:.3}",
-                c.gate.lean,
-                c.gate.lean_bar
+                c.gate.t.abs() >= c.gate.t_bar,
+                "noise_from {noise_from:?}: t {:.2} vs bar {:.2}",
+                c.gate.t,
+                c.gate.t_bar
+            );
+            // the current noise, read from the window's own residuals: ≈ 1
+            // without a jump, ≈ 3 inside it — the move's footprint does not
+            // inflate it
+            let regime = if noise_from.is_some() { 3.0 } else { 1.0 };
+            assert!(
+                (c.gate.sigma_hat - regime).abs() < 0.5 * regime,
+                "noise_from {noise_from:?}: σ̂ {:.2} against the regime's {}",
+                c.gate.sigma_hat,
+                regime
             );
             assert!(
                 c.gate.ratio > c.gate.scatter_bar,
-                "the move IS the scatter — the old gate held exactly here: ratio {:.3} vs bar {:.3}",
+                "the move IS the scatter — the old gate held exactly here: ratio {:.2} vs bar {:.2}",
                 c.gate.ratio,
                 c.gate.scatter_bar
+            );
+            // the move per unit excitation is above k: the crossing below is the
+            // move's drift, not the window's noise
+            assert!(
+                c.z_mean.abs() > 1.0,
+                "noise_from {noise_from:?}: z_mean {:.3} — under k a crossing is noise",
+                c.z_mean
             );
             let a = c.last.as_ref().unwrap_or_else(|| {
                 panic!(
@@ -3171,13 +3261,13 @@ mod tests {
     #[test]
     fn a_noise_jump_holds_a_sparse_dial_too() {
         let w = Wants::default();
-        // The same sparse dial, no move: a noise jump's footprint on it is wide
-        // — the excited rows carry the noise amplified by their weight — and
-        // leans nowhere: held like every other edge while the unit is stale,
+        // The sparse dial (at the dense dial's amplitude), no move, noise ×3 from
+        // 420: the input is wide and its mean within five standard errors of the
+        // CURRENT noise — held like every other edge while the unit is stale,
         // released once it has followed.
         let (full, _) = fly_world_noise(
             &World::mesh(),
-            2.0,
+            6.4,
             516.0,
             None,
             None,
@@ -3191,12 +3281,12 @@ mod tests {
         assert!(ga.error.is_none(), "{:?}", ga.error);
         let c = cusum_of(&ga, &tender(0));
         eprintln!(
-            "the jump on the sparse dial: ratio {:.3} scatter_bar {:.3} lean {:.3} lean_bar {:.3}",
-            c.gate.ratio, c.gate.scatter_bar, c.gate.lean, c.gate.lean_bar
+            "the jump on the sparse dial: ratio {:.2} scatter_bar {:.2} t {:.2} t_bar {:.2} sigma_hat {:.2}",
+            c.gate.ratio, c.gate.scatter_bar, c.gate.t, c.gate.t_bar, c.gate.sigma_hat
         );
         assert!(c.gate.held, "the sparse dial under a jump: {:?}", c.gate);
         assert!(c.gate.ratio > c.gate.scatter_bar, "{:?}", c.gate);
-        assert!(c.gate.lean.abs() < c.gate.lean_bar, "{:?}", c.gate);
+        assert!(c.gate.t.abs() < c.gate.t_bar, "{:?}", c.gate);
         assert!(crossings(&ga).is_empty(), "{:?}", crossings(&ga));
         assert!(
             alarms_for_dial(&stream, "g", &tender(0), "param_0", &w, 1.0).is_empty(),
@@ -3208,6 +3298,36 @@ mod tests {
         let ga = alarm_group(&stream, "g", &listener, None, &w, 1.0).unwrap();
         let c = cusum_of(&ga, &tender(0));
         assert!(!c.gate.held, "still held at 510: {:?}", c.gate);
+
+        // The limit, told true: the sparse dial at δ 2 — its move μ = 0.88, under
+        // k — flipped inside the same ×3 jump. Against the triple noise it is a
+        // ≈ 2.4σ event: no statistic tells it from the static, and the gate holds
+        // it with the noise by the same two numbers.
+        let (full, _) = fly_world_noise(
+            &World::mesh(),
+            2.0,
+            456.0,
+            None,
+            Some(420.0),
+            None,
+            Some((420.0, 3.0)),
+            0,
+        );
+        let stream = until(&full, 450.0);
+        let ga = alarm_group(&stream, "g", &listener, None, &w, 1.0).unwrap();
+        let c = cusum_of(&ga, &tender(0));
+        eprintln!(
+            "the small move inside the jump: t {:.2} t_bar {:.2} sigma_hat {:.2} ratio {:.2} scatter_bar {:.2}",
+            c.gate.t, c.gate.t_bar, c.gate.sigma_hat, c.gate.ratio, c.gate.scatter_bar
+        );
+        assert!(
+            c.gate.held,
+            "a 2.4σ event in triple noise is held with it: {:?}",
+            c.gate
+        );
+        assert!(c.gate.ratio > c.gate.scatter_bar, "{:?}", c.gate);
+        assert!(c.gate.t.abs() < c.gate.t_bar, "{:?}", c.gate);
+        assert!(crossings(&ga).is_empty(), "{:?}", crossings(&ga));
     }
 
     #[test]
