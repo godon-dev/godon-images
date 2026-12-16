@@ -1468,8 +1468,10 @@ fn lean_bar_of(n_rows_eff: f64, n_eff: f64) -> f64 {
 /// variance: (n, p_det) the partial fit's over the fed rows, (n_ref, p_ref) the
 /// reference fit's. ≈ 0.98 on the bench.
 fn band_centre_of(n: usize, p_det: usize, n_ref: usize, p_ref: usize) -> f64 {
-    let _ = (n, p_det, n_ref, p_ref);
-    todo!("the band's centre: the two fits' degrees of freedom under z_sd")
+    let n = n as f64;
+    // f64 throughout: a degenerate window (n ≤ p) gives a NaN centre — the
+    // check under no change then fails loudly with the number, never a panic
+    (((n - p_det as f64) / n) * (n_ref as f64 / (n_ref as f64 - p_ref as f64))).sqrt()
 }
 
 /// The long room's scale band — its half-width: GATE_Z·√(1/(2·n_eff) +
@@ -1477,8 +1479,7 @@ fn band_centre_of(n: usize, p_det: usize, n_ref: usize, p_ref: usize) -> f64 {
 /// unit's own (σ_short is a MAD estimate: relative variance 1.36 a row).
 /// ≈ 0.61 on the bench.
 fn band_half_of(n_eff: f64, n_ref_eff: f64) -> f64 {
-    let _ = (n_eff, n_ref_eff);
-    todo!("the band's half-width: GATE_Z·√(1/(2·n_eff) + 1.36/n_ref_eff)")
+    GATE_Z * (1.0 / (2.0 * n_eff) + 1.36 / n_ref_eff).sqrt()
 }
 
 /// The crossings one evaluation found. The gate holds: a gated relationship's
