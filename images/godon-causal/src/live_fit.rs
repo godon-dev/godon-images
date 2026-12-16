@@ -696,12 +696,14 @@ pub fn consistency(
 //
 // Known limits, by design: (1) inside a noise jump the hold takes what the t
 // cannot tell from noise — a move whose size per unit excitation is under
-// GATE_Z standard errors of the CURRENT noise (at a ×3 jump, on a 1-in-9 dial
-// at the dense dial's amplitude, a 2.8σ-sized move reads t ≈ 2.4: honestly held,
-// for no statistic separates it from the static); a move past the bar leans
-// through the jump, dense or concentrated, its dz inflated by the stale unit
-// until the unit follows. Outside a jump nothing is held — the scatter bar is
-// not cleared. (The mean share the gate read before collapsed to ≈ √f on a
+// GATE_Z standard errors of the CURRENT noise. By CI's numbers (PR 2d): under
+// a ×3 jump the 1-in-9 dial's δ-2 move reads t 6.2 — released — and its δ-1
+// move ≈ 3.1 — held; the boundary sits at ≈ 0.76 in the CUSUM's currency there,
+// under k = 1: a move the CUSUM could not trip on anyway. Under a ×9 jump the
+// boundary is ≈ 2.3, above k. A move past the bar goes through the jump, dense
+// or concentrated, its dz inflated by the stale unit until the unit follows.
+// Outside a jump nothing is held — the scatter bar is not cleared. (The mean
+// share the gate read before collapsed to ≈ √f on a
 // concentrated dial — the resting rows carry z ≈ 0, noise included — and held
 // every tripping move there in every regime: the review's major on PR 2c. The
 // lean tried next did not concentrate — its noise kept sd ≈ 0.6 at every n —
@@ -3315,13 +3317,16 @@ mod tests {
         let c = cusum_of(&ga, &tender(0));
         assert!(!c.gate.held, "still held at 510: {:?}", c.gate);
 
-        // The limit, told true: the sparse dial at δ 2 — its move μ = 0.88, under
-        // k — flipped inside the same ×3 jump. Against the triple noise it is a
-        // ≈ 2.4σ event: no statistic tells it from the static, and the gate holds
-        // it with the noise by the same two numbers.
+        // The limit, told true: the sparse dial at δ 1 — its move half the dense
+        // dial's amplitude in the CUSUM's currency — flipped inside the same ×3
+        // jump. Against the triple noise it is a ≈ 3σ event: under the bar, held
+        // with the noise by the same two numbers. (At δ 2 CI read t −6.22 against
+        // 5.38 — released: the limit sits lower than the arithmetic said, at
+        // ≈ 0.76 in the CUSUM's currency under a ×3 jump — under k = 1, a move
+        // the CUSUM could not trip on anyway.)
         let (full, _) = fly_world_noise(
             &World::mesh(),
-            2.0,
+            1.0,
             456.0,
             None,
             Some(420.0),
@@ -3338,7 +3343,7 @@ mod tests {
         );
         assert!(
             c.gate.held,
-            "a 2.4σ event in triple noise is held with it: {:?}",
+            "a ≈ 3σ event in triple noise is held with it: {:?}",
             c.gate
         );
         assert!(c.gate.ratio > c.gate.scatter_bar, "{:?}", c.gate);
