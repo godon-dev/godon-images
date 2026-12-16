@@ -1506,8 +1506,21 @@ fn t_of(
     z_mean: f64,
     n_rows_eff: f64,
 ) -> (f64, f64) {
-    let _ = (fed, excitation_sq, z_mean, n_rows_eff);
-    todo!("the move's t and σ̂")
+    let n = fed.len() as f64;
+    // σ̂²: every row's residual around the fitted mean, scaled by its own weight —
+    // one unit-scale term per row, whatever that weight; a row without excitation
+    // (w = 0, z = 0) has nothing to say and says nothing
+    let mut acc = 0.0f64;
+    for s in fed {
+        let w = s.3 * s.3 / excitation_sq;
+        if w > 0.0 {
+            let r = s.1 - z_mean * w;
+            acc += r * r / w;
+        }
+    }
+    let sigma_hat = (acc / n).sqrt();
+    let t = z_mean * n_rows_eff.sqrt() / sigma_hat;
+    (t, sigma_hat)
 }
 
 /// The t bar: the Student-t quantile at the normal's GATE_Z level for
@@ -1516,8 +1529,11 @@ fn t_of(
 /// short windows, +∞ when ν ≤ 0. So the hold's false-release probability stays
 /// at the normal's five-standard-error level whatever the window's length.
 fn t_bar_of(n_rows_eff: f64) -> f64 {
-    let _ = n_rows_eff;
-    todo!("the t bar")
+    let nu = n_rows_eff - 1.0;
+    if nu <= 0.0 {
+        return f64::INFINITY;
+    }
+    GATE_Z + (GATE_Z.powi(3) + GATE_Z) / (4.0 * nu)
 }
 
 /// The long room's scale band — its centre: √(((n − p_det)/n)·(n_ref/(n_ref −
