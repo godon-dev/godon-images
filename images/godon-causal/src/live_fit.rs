@@ -1448,8 +1448,9 @@ pub fn alarm_group(
 /// and leans with √(f·n). NaN when the input has no scatter (every z zero) —
 /// then the gate cannot hold, and the relationship says why.
 fn lean_of(zs: &[f64]) -> f64 {
-    let _ = zs;
-    todo!("the lean: Σz/√(Σz²), NaN when there is no scatter")
+    let a: f64 = zs.iter().sum();
+    let q: f64 = zs.iter().map(|z| z * z).sum();
+    a / q.sqrt()
 }
 
 /// The lean bar: √(2/π) + GATE_Z·√(0.363/n_rows_eff + 0.08/n_eff). The first
@@ -1459,8 +1460,7 @@ fn lean_of(zs: &[f64]) -> f64 {
 /// and |Σz| knows it not. The second is the error of √(Σz²) as the scale, on the
 /// weights' effective count.
 fn lean_bar_of(n_rows_eff: f64, n_eff: f64) -> f64 {
-    let _ = (n_rows_eff, n_eff);
-    todo!("the lean bar: √(2/π) + GATE_Z·√(0.363/n_rows_eff + 0.08/n_eff)")
+    (2.0 / std::f64::consts::PI).sqrt() + GATE_Z * (0.363 / n_rows_eff + 0.08 / n_eff).sqrt()
 }
 
 /// The long room's scale band — its centre: √(((n − p_det)/n)·(n_ref/(n_ref −
@@ -1882,6 +1882,7 @@ pub(crate) mod bench_world {
     /// `sparse_who` is the one tender whose murmur is the sparse pattern (one trial in
     /// nine at +δ, the rest at rest) — every other tender carries its square wave.
     /// Returns the buffers and every tender's last trial time.
+    #[allow(clippy::too_many_arguments)] // the world's options are its parameters; a struct would be ceremony on a test builder
     pub fn fly_world_noise(
         world: &World,
         delta: f64,
