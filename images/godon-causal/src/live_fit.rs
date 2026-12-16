@@ -731,7 +731,7 @@ pub struct Regime {
     /// above 1 the long window's noise grew, below 1 it shrank.
     pub ratio: f64,
     /// |ln ratio| beyond five standard errors of the two scatters' estimates (the
-    /// MAD estimator's efficiency 0.37 enters the sample sizes).
+    /// MAD estimator's relative variance, 1.36 a row, enters the sample sizes).
     pub changed: bool,
     /// The bar `changed` reads: five standard errors of the two scatters'
     /// estimates, in ln units — carried so the finding's number is in the view,
@@ -1024,8 +1024,10 @@ pub fn alarm_group(
         && first.sigma_long_raw.is_finite())
     .then(|| {
         let ratio = first.sigma_long_raw / first.sigma_short;
-        let bar = 5.0
-            * (1.0 / (0.37 * first.n as f64) + 1.0 / (0.37 * first.n_long.max(1) as f64)).sqrt();
+        // 1.36 ≈ 1/(2·0.37): the sample SD's relative variance 1/(2n) over the MAD
+        // estimator's efficiency 0.37 — the estimator's relative variance a row.
+        // (1/0.37 was relative to the sample VARIANCE — a √2 too wide.)
+        let bar = 5.0 * (1.36 / first.n as f64 + 1.36 / first.n_long.max(1) as f64).sqrt();
         Regime {
             ratio,
             changed: ratio > 0.0 && ratio.ln().abs() > bar,
