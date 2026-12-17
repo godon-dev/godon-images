@@ -715,6 +715,28 @@ pub fn consistency(
 // false-alarm budget than the ARL formula sizes — the soak room measures it;
 // h is never bent.
 //
+// FORMING and ABSENCE — the alarm knows when it cannot decide. The reference
+// window is [now − X − W, now − X) on the listener's clock; it is FORMING while
+// it is not seen from its start by BOTH buffers — the listener's first row or the
+// dial's first row lies inside the window (a tender that began publishing inside
+// it). While forming the relationship has no CUSUM, the row says which buffer and
+// how far — (window.end − the later first row)/W of the window observed — and the
+// group counts its forming relationships: the door's one-line answer to "is the
+// alarm live yet?". The first minutes of a probe cell are this state: the gate
+// room of 12-17 heard 50 alarms on a half-formed reference (σ̂ 13–44 while the map
+// formed) and none after the first whole window. A gap INSIDE the window is not
+// forming (the fit tolerates gaps); a buffer trimmed by the age bound is not
+// forming — its first row predates the window while the buffer holds more than
+// X + W = 90 s of rows: 2,400 rows at up to ≈ 26 rows/s, 1,200 s of age. ABSENCE:
+// a tender of the group with no rows over the reference window is not a column and
+// has no relationship to evaluate; it is LISTED — one row per param of its latest
+// row — with the row that says so ("no rows over the reference window: last row
+// at t", or "first row at t, none yet in the window" for a tender that began after
+// it), cusum None, forming None; `crossings` never sees it. The limit, written: a
+// tender that has NEVER published has no buffer and cannot be listed by the engine
+// — the rounds know it through the api; the alarm cannot. A tender gone quiet keeps
+// its buffer for the age bound (1,200 s) and then leaves the stream altogether.
+//
 // The reference window ends where the detection window begins, so the pre-change
 // samples inside the detection window are scored against a clean map and never
 // accumulate toward the wrong side; the fit's own sliding window (`fit_group`, the
@@ -938,6 +960,10 @@ pub struct RelationshipAlarm {
     pub dial_param: String,
     pub cusum: Option<CusumState>,
     pub why: Option<String>,
+    /// The fraction of the reference window observed while it is still forming —
+    /// the window not yet seen from its start by both buffers; `None` when the
+    /// reference is whole (live) or the row is not a relationship the alarm scores.
+    pub forming: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -959,6 +985,9 @@ pub struct GroupAlarm {
     pub detection: (f64, f64),
     /// Derived from the reference fit's own rate and columns.
     pub params: Option<FitParams>,
+    /// How many of the listener's relationships are still forming their reference —
+    /// the door's one-line answer to "is the alarm live yet?": zero when it is.
+    pub forming: usize,
     /// The regime finding from the reference fit — the long window's scatter against
     /// the reference window's own. `None` when the fit has no σ.
     pub regime: Option<Regime>,
@@ -991,6 +1020,78 @@ struct Moving {
     center: f64,
 }
 
+/// A reference window still forming: which buffer's first row lies inside the window,
+/// where it begins, and how much of the window is observed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Forming {
+    /// The listener's rows begin inside the window (else the dial's do).
+    listener: bool,
+    /// The later of the two buffers' first rows, on the listener's clock.
+    first_t: f64,
+    /// The share of the window seen so far, in [0, 1] — 0 when nothing of it is, 1 when it is whole.
+    fraction: f64,
+}
+
+/// The reference window's forming state for one relationship: `Some` while the window
+/// is not observed from its start by BOTH buffers (a tender that began publishing
+/// inside it), with the observed fraction `(window.end − the later first row) / W`;
+/// `None` when the window is whole on both sides. The caller has asked whether a first
+/// row lies inside the window; this measures how far the window is.
+fn forming_of(
+    reference: (f64, f64),
+    window_secs: f64,
+    first_listener: Option<f64>,
+    first_dial: Option<f64>,
+) -> Option<Forming> {
+    let _ = (reference, window_secs, first_listener, first_dial);
+    todo!("the forming fraction — not yet implemented")
+}
+
+/// The forming row's `why`: which buffer and how far.
+fn forming_why(f: &Forming) -> String {
+    let whose = if f.listener {
+        "the listener's rows"
+    } else {
+        "the dial's rows"
+    };
+    let pct = (f.fraction * 100.0).round() as usize;
+    format!(
+        "reference forming: {whose} begin at {:.1} — {pct} % of the window observed",
+        f.first_t
+    )
+}
+
+/// The silent dial's `why`: it was there and went quiet before the window, or it began
+/// after the window and has no row inside it yet.
+fn absent_why(tbuf: &TenderBuffer<StreamRow>, reference: (f64, f64)) -> String {
+    let first = tbuf.first().map_or(f64::NAN, |r| r.t);
+    if first >= reference.1 {
+        return format!("first row at {first:.1}, none yet in the window");
+    }
+    // the last row before the window — the buffer's own last when it went quiet
+    let last = tbuf
+        .iter()
+        .filter(|r| r.t < reference.0)
+        .last()
+        .map_or(first, |r| r.t);
+    format!("no rows over the reference window: last row at {last:.1}")
+}
+
+/// The param a silent dial's row carries when its latest row has no dial.
+const ABSENT_PARAM: &str = "unknown";
+
+/// The rows for the group's buffers the caller found absent from the evaluation — a
+/// tender with rows but none over the reference window: one row per param of its
+/// latest row (one, `ABSENT_PARAM`, when it carries none), `cusum` None, `forming`
+/// None, the `why` from `absent_why`.
+fn absent_rows(
+    absent: &[&TenderBuffer<StreamRow>],
+    reference: (f64, f64),
+) -> Vec<RelationshipAlarm> {
+    let _ = (absent, reference, ABSENT_PARAM, absent_why);
+    todo!("the absent dial's rows — not yet implemented")
+}
+
 /// Evaluate the alarm for one listener against the group: the reference fit over the
 /// W before the detection window, the CUSUM over the detection window per cross
 /// relationship and reading key. `None` when the listener has no rows in the group.
@@ -1021,6 +1122,7 @@ pub fn alarm_group(
         reference,
         detection,
         params,
+        forming: 0,
         regime: None,
         gate: GATE_Z,
         fits,
@@ -1108,6 +1210,28 @@ pub fn alarm_group(
         .filter(|&i| columns[i].is_some())
         .collect();
 
+    // ABSENCE: a tender of the group with rows but none over the reference window is
+    // not a column and has no relationship to evaluate — it is listed, so its silence
+    // is in the view (a buffer with no row at all is a tender the engine never heard
+    // of: it cannot be listed — the rounds know it through the api)
+    let absent: Vec<RelationshipAlarm> = {
+        let silent: Vec<&TenderBuffer<StreamRow>> = stream
+            .iter()
+            .filter(|((g, tender), tbuf)| {
+                g == group
+                    && tender != listener
+                    && !tbuf.is_empty()
+                    && !first.relationships.iter().any(|r| &r.dial_tender == tender)
+            })
+            .map(|(_, tbuf)| tbuf)
+            .collect();
+        if silent.is_empty() {
+            Vec::new()
+        } else {
+            absent_rows(&silent, reference)
+        }
+    };
+
     let mut out = Vec::new();
     for f in &fits {
         if let Some(e) = &f.error {
@@ -1151,7 +1275,33 @@ pub fn alarm_group(
                 dial_param: rel.dial_param.clone(),
                 cusum,
                 why: Some(why.to_string()),
+                forming: None,
             };
+            // FORMING: the reference window not yet seen from its start by both buffers
+            // — a cross relationship has no CUSUM until the window is whole, and the
+            // row says which buffer and how far (the own dial is never scored)
+            let first_dial = stream
+                .get(&(group.to_string(), rel.dial_tender.clone()))
+                .and_then(|b| b.first())
+                .map(|r| r.t);
+            let first_listener = buf.first().map(|r| r.t);
+            let later_first = [first_listener, first_dial]
+                .iter()
+                .filter_map(|t| *t)
+                .fold(f64::NEG_INFINITY, f64::max);
+            if rel.dial_tender != listener && later_first > reference.0 {
+                let forming =
+                    forming_of(reference, wants.max_window_secs, first_listener, first_dial)
+                        .expect("a first row inside the window forms the reference");
+                relationships.push(RelationshipAlarm {
+                    dial_tender: rel.dial_tender.clone(),
+                    dial_param: rel.dial_param.clone(),
+                    cusum: None,
+                    why: Some(forming_why(&forming)),
+                    forming: Some(forming.fraction),
+                });
+                continue;
+            }
             let Some(m) = m else {
                 relationships.push(named(
                     None,
@@ -1265,6 +1415,7 @@ pub fn alarm_group(
                         "no excitation over the detection window: the dial did not move apart from the others"
                             .to_string(),
                     ),
+                    forming: None,
                 });
                 continue;
             }
@@ -1471,19 +1622,27 @@ pub fn alarm_group(
                     "the input has neither residual noise nor a mean: nothing for the t to read — not held"
                         .to_string()
                 }),
+                forming: None,
             });
         }
+        relationships.extend(absent.iter().cloned());
         out.push(ListenerAlarm {
             reading: f.reading.clone(),
             error: None,
             relationships,
         });
     }
+    let forming = out
+        .iter()
+        .flat_map(|f| f.relationships.iter())
+        .filter(|r| r.forming.is_some())
+        .count();
     Some(GroupAlarm {
         listener: listener.to_string(),
         reference,
         detection,
         params: gf.params,
+        forming,
         regime,
         gate: GATE_Z,
         fits: out,
@@ -1678,6 +1837,7 @@ pub fn view_with_alarms(
                 "k": k,
                 "h": ga.params.map(|p| p.h),
                 "unit": "sigma_short",
+                "forming": ga.forming,
                 "regime": ga.regime,
                 "gate": {
                     "gate_z": ga.gate,
@@ -1704,6 +1864,7 @@ pub fn view_with_alarms(
                             Some(ra) => {
                                 r["cusum"] = json!(ra.cusum);
                                 r["why"] = json!(ra.why);
+                                r["forming"] = json!(ra.forming);
                             }
                             None => {
                                 r["cusum"] = serde_json::Value::Null;
@@ -1711,6 +1872,38 @@ pub fn view_with_alarms(
                                     "no evaluation for this reading".to_string()
                                 }));
                             }
+                        }
+                    }
+                    // the alarm's rows the fit's view does not carry — a dial with no
+                    // rows over the map's window either — appended, so an absent dial is
+                    // in the view with the row that says why
+                    if let Some(la) = la {
+                        let listed: Vec<(String, String)> = rels
+                            .iter()
+                            .filter_map(|r| {
+                                Some((
+                                    r["dial_tender"].as_str()?.to_string(),
+                                    r["dial_param"].as_str()?.to_string(),
+                                ))
+                            })
+                            .collect();
+                        for ra in &la.relationships {
+                            if listed
+                                .iter()
+                                .any(|(t, p)| *t == ra.dial_tender && *p == ra.dial_param)
+                            {
+                                continue;
+                            }
+                            rels.push(json!({
+                                "dial_tender": ra.dial_tender,
+                                "dial_param": ra.dial_param,
+                                "gain": null,
+                                "bar": null,
+                                "own": false,
+                                "cusum": ra.cusum,
+                                "why": ra.why,
+                                "forming": ra.forming,
+                            }));
                         }
                     }
                 }
@@ -3399,6 +3592,262 @@ mod tests {
         assert!(ga.fits.is_empty());
         assert!(crossings(&ga).is_empty());
         assert!(alarm_group(&stream, "g", "nobody", None, &w, 1.0).is_none());
+    }
+
+    /// Tender `who`'s buffer rebuilt from its rows at or after `from` — a dial that
+    /// published nothing before; returns its first row's time.
+    fn joined_from(stream: &mut Buffers, who: usize, from: f64) -> f64 {
+        let buf = stream.get_mut(&("g".to_string(), tender(who))).unwrap();
+        let rows: Vec<StreamRow> = buf.window(from, f64::INFINITY);
+        *buf = TenderBuffer::new(tender(who), usize::MAX, f64::INFINITY);
+        for r in rows {
+            buf.push(r);
+        }
+        buf.first().unwrap().t
+    }
+
+    /// Tender `who`'s buffer rebuilt from its rows before `from` — a dial that went
+    /// silent; returns its last row's time.
+    fn silent_from(stream: &mut Buffers, who: usize, from: f64) -> f64 {
+        let buf = stream.get_mut(&("g".to_string(), tender(who))).unwrap();
+        let rows: Vec<StreamRow> = buf.window(f64::NEG_INFINITY, from);
+        *buf = TenderBuffer::new(tender(who), usize::MAX, f64::INFINITY);
+        for r in rows {
+            buf.push(r);
+        }
+        buf.last().unwrap().t
+    }
+
+    #[test]
+    fn a_relationship_whose_reference_is_still_forming_has_no_cusum_and_says_how_far() {
+        let w = Wants::default();
+        let (full, _) = fly(2.0, 480.0, None);
+        // The listener is the world's late starter (rows from 110 s): at now ≈ 150
+        // the reference window [now − 90, now − 30) = [60, 120) begins before its
+        // first row — a sixth of it is seen — and every cross relationship is
+        // forming: no CUSUM, the why naming the listener's rows and how far, the
+        // group counting them, nothing to cross
+        let stream = until(&full, 150.0);
+        let listener = tender(N - 1);
+        let ga = alarm_group(&stream, "g", &listener, None, &w, 1.0).expect("rows");
+        assert!(ga.error.is_none(), "{:?}", ga.error);
+        let (start, end) = ga.reference;
+        let first_l = stream
+            .get(&("g".to_string(), listener.clone()))
+            .unwrap()
+            .first()
+            .unwrap()
+            .t;
+        assert!(
+            start < first_l && first_l < end,
+            "the window [{start:.1}, {end:.1}) begins before the listener's first row {first_l}"
+        );
+        let expected = ((end - first_l) / w.max_window_secs).clamp(0.0, 1.0);
+        assert!(
+            (expected - 1.0 / 6.0).abs() < 0.02,
+            "a sixth of the window observed: {expected}"
+        );
+        let pct = (expected * 100.0).round() as usize;
+        let mut cross = 0usize;
+        for f in &ga.fits {
+            for r in &f.relationships {
+                if r.dial_tender == listener {
+                    assert!(
+                        r.forming.is_none(),
+                        "the own dial is never scored: {:?}",
+                        r.why
+                    );
+                    continue;
+                }
+                cross += 1;
+                assert!(
+                    r.cusum.is_none(),
+                    "{listener} <- {} scored on a forming reference",
+                    r.dial_tender
+                );
+                assert_eq!(r.forming, Some(expected), "{listener} <- {}", r.dial_tender);
+                assert_eq!(
+                    r.why.as_deref(),
+                    Some(
+                        &format!(
+                            "reference forming: the listener's rows begin at {first_l:.1} — {pct} % of the window observed"
+                        )[..]
+                    )
+                );
+            }
+        }
+        assert!(cross > 0, "the cross relationships are listed");
+        assert_eq!(ga.forming, cross);
+        assert!(crossings(&ga).is_empty());
+        // The window whole on both sides (every dial began by 110 s): live — a CUSUM
+        // each, nothing forming
+        let stream = until(&full, 220.0);
+        let ga = alarm_group(&stream, "g", &listener, None, &w, 1.0).expect("rows");
+        assert!(ga.error.is_none(), "{:?}", ga.error);
+        assert_eq!(ga.forming, 0);
+        for f in &ga.fits {
+            for r in &f.relationships {
+                assert!(
+                    r.forming.is_none(),
+                    "{listener} <- {} still forming at a whole window",
+                    r.dial_tender
+                );
+                if r.dial_tender == listener {
+                    continue;
+                }
+                assert!(
+                    r.cusum.is_some(),
+                    "{listener} <- {} has no CUSUM at a whole window: {:?}",
+                    r.dial_tender,
+                    r.why
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_dial_that_joins_inside_the_window_forms_alone() {
+        let w = Wants::default();
+        let (full, _) = fly(2.0, 480.0, None);
+        // Tender 3 published nothing before 300 s: at now ≈ 350 the reference window
+        // [260, 320) holds its first rows and not its start — the relationships it
+        // feeds form alone, every other one is live
+        let mut stream = until(&full, 350.0);
+        let joined = joined_from(&mut stream, 3, 300.0);
+        let listener = tender(0);
+        let ga = alarm_group(&stream, "g", &listener, None, &w, 1.0).expect("rows");
+        assert!(ga.error.is_none(), "{:?}", ga.error);
+        let (start, end) = ga.reference;
+        assert!(
+            start < joined && joined < end,
+            "the dial joins inside [{start:.1}, {end:.1}): {joined}"
+        );
+        let expected = ((end - joined) / w.max_window_secs).clamp(0.0, 1.0);
+        let pct = (expected * 100.0).round() as usize;
+        let (mut forming, mut live) = (0usize, 0usize);
+        for f in &ga.fits {
+            for r in &f.relationships {
+                if r.dial_tender == listener {
+                    continue;
+                }
+                if r.dial_tender == tender(3) {
+                    forming += 1;
+                    assert!(
+                        r.cusum.is_none(),
+                        "{listener} <- {} scored on a forming reference",
+                        r.dial_tender
+                    );
+                    assert_eq!(r.forming, Some(expected));
+                    assert_eq!(
+                        r.why.as_deref(),
+                        Some(
+                            &format!(
+                                "reference forming: the dial's rows begin at {joined:.1} — {pct} % of the window observed"
+                            )[..]
+                        )
+                    );
+                } else {
+                    live += 1;
+                    assert!(
+                        r.forming.is_none(),
+                        "{listener} <- {} forms at a whole window: {:?}",
+                        r.dial_tender,
+                        r.why
+                    );
+                    assert!(
+                        r.cusum.is_some(),
+                        "{listener} <- {} has no CUSUM: {:?}",
+                        r.dial_tender,
+                        r.why
+                    );
+                }
+            }
+        }
+        assert!(forming > 0 && live > 0, "forming {forming}, live {live}");
+        assert_eq!(ga.forming, forming);
+        assert!(crossings(&ga).is_empty(), "a plain world crosses nowhere");
+        // The window past the dial's first row: everything live
+        let mut stream = until(&full, 450.0);
+        joined_from(&mut stream, 3, 300.0);
+        let ga = alarm_group(&stream, "g", &listener, None, &w, 1.0).expect("rows");
+        assert!(ga.error.is_none(), "{:?}", ga.error);
+        assert_eq!(ga.forming, 0);
+        for f in &ga.fits {
+            for r in &f.relationships {
+                assert!(
+                    r.forming.is_none(),
+                    "{listener} <- {} still forming",
+                    r.dial_tender
+                );
+                if r.dial_tender == listener {
+                    continue;
+                }
+                assert!(
+                    r.cusum.is_some(),
+                    "{listener} <- {} has no CUSUM: {:?}",
+                    r.dial_tender,
+                    r.why
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_dial_silent_over_the_window_is_listed_and_says_so() {
+        let w = Wants::default();
+        let (full, _) = fly(2.0, 480.0, None);
+        // Tender 4 stopped publishing at 300 s and tender 5 began after the window:
+        // at now ≈ 350 the reference window [260, 320) holds nothing of either — not
+        // a column, no relationship — and the evaluation lists both, each with the
+        // row that says why
+        let mut stream = until(&full, 350.0);
+        let last = silent_from(&mut stream, 4, 300.0);
+        let began = joined_from(&mut stream, 5, 325.0);
+        let listener = tender(0);
+        let ga = alarm_group(&stream, "g", &listener, None, &w, 1.0).expect("rows");
+        assert!(ga.error.is_none(), "{:?}", ga.error);
+        let (start, end) = ga.reference;
+        assert!(
+            last < start,
+            "the silent dial's last row {last} lies before the window [{start:.1}, {end:.1})"
+        );
+        assert!(
+            began >= end,
+            "the late dial's first row {began} lies after the window [{start:.1}, {end:.1})"
+        );
+        let (mut silent, mut late) = (0usize, 0usize);
+        for f in &ga.fits {
+            for r in &f.relationships {
+                if r.dial_tender == tender(4) {
+                    silent += 1;
+                    assert!(r.cusum.is_none() && r.forming.is_none(), "{r:?}");
+                    assert_eq!(r.dial_param, "param_0");
+                    assert_eq!(
+                        r.why.as_deref(),
+                        Some(
+                            &format!("no rows over the reference window: last row at {last:.1}")[..]
+                        )
+                    );
+                } else if r.dial_tender == tender(5) {
+                    late += 1;
+                    assert!(r.cusum.is_none() && r.forming.is_none(), "{r:?}");
+                    assert_eq!(
+                        r.why.as_deref(),
+                        Some(&format!("first row at {began:.1}, none yet in the window")[..])
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            (silent, late),
+            (1, 1),
+            "each silent dial listed once per reading key: {silent}, {late}"
+        );
+        assert_eq!(ga.forming, 0);
+        assert!(
+            crossings(&ga).is_empty(),
+            "the silent dials' rows never cross"
+        );
     }
 
     #[test]

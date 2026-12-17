@@ -6110,4 +6110,61 @@ mod alarm_tests {
         assert_eq!(again["aimed"]["alarm"]["listener"], tender(N - 1));
         assert_eq!(state.alarms.read().await.len(), 1);
     }
+
+    #[tokio::test]
+    async fn the_door_says_when_the_alarm_is_still_forming_and_names_the_dials_it_cannot_see() {
+        // FORMING: the listener's rows begin inside the reference window — every
+        // cross relationship without a CUSUM (no gate to read), its why saying how
+        // far, the number on the row and the count in the alarm block; nothing
+        // latched
+        let state = Arc::new(AppState::new(TrialReader::from_env()));
+        let (stream, _) = fly_flipped(2.0, 480.0, 420.0);
+        *state.stream.write().await = until(&stream, 150.0);
+        let v = get_fit(State(state.clone()), Path(tender(N - 1)), fit_query("g"))
+            .await
+            .unwrap()
+            .0;
+        let forming = v["alarm"]["forming"]
+            .as_u64()
+            .expect("alarm.forming is a number");
+        assert!(forming > 0, "{}", v["alarm"]);
+        let rels = v["fits"][0]["relationships"].as_array().unwrap();
+        let r0 = rels.iter().find(|r| r["dial_tender"] == tender(0)).unwrap();
+        assert!(r0["cusum"].is_null(), "{}", r0);
+        assert!(r0["why"].as_str().unwrap().contains("forming"), "{}", r0);
+        assert!(r0["forming"].is_number(), "{}", r0);
+        assert!(v["alarms"].as_array().unwrap().is_empty());
+        assert_eq!(state.alarms.read().await.len(), 0);
+
+        // ABSENCE: tender 4 went silent at 280 s — the map's window [290, 350) holds
+        // nothing of it either, and the view still carries its row, saying why
+        let state = Arc::new(AppState::new(TrialReader::from_env()));
+        let mut stream = until(&stream, 350.0);
+        let buf = stream.get_mut(&("g".to_string(), tender(4))).unwrap();
+        let rows: Vec<StreamRow> = buf.window(f64::NEG_INFINITY, 280.0);
+        *buf = TenderBuffer::new(tender(4), usize::MAX, f64::INFINITY);
+        for r in rows {
+            buf.push(r);
+        }
+        let last = buf.last().unwrap().t;
+        *state.stream.write().await = stream;
+        let v = get_fit(State(state), Path(tender(0)), fit_query("g"))
+            .await
+            .unwrap()
+            .0;
+        let rels = v["fits"][0]["relationships"].as_array().unwrap();
+        let r4 = rels
+            .iter()
+            .find(|r| r["dial_tender"] == tender(4))
+            .expect("the silent dial is in the view");
+        assert!(r4["cusum"].is_null(), "{}", r4);
+        assert!(r4["forming"].is_null(), "{}", r4);
+        let why = r4["why"].as_str().unwrap();
+        assert!(
+            why.starts_with("no rows over the reference window: last row at"),
+            "{why}"
+        );
+        assert!(why.ends_with(&format!("{last:.1}")), "{why}");
+        assert_eq!(v["alarm"]["forming"], 0);
+    }
 }
