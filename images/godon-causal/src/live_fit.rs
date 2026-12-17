@@ -1036,15 +1036,25 @@ struct Forming {
 /// is not observed from its start by BOTH buffers (a tender that began publishing
 /// inside it), with the observed fraction `(window.end − the later first row) / W`;
 /// `None` when the window is whole on both sides. The caller has asked whether a first
-/// row lies inside the window; this measures how far the window is.
+/// row lies inside the window; this measures how far the window is: the later of the
+/// two buffers is the one the window waits for, and the row names it.
 fn forming_of(
     reference: (f64, f64),
     window_secs: f64,
     first_listener: Option<f64>,
     first_dial: Option<f64>,
 ) -> Option<Forming> {
-    let _ = (reference, window_secs, first_listener, first_dial);
-    todo!("the forming fraction — not yet implemented")
+    let (first_l, first_d) = (first_listener?, first_dial?);
+    let (listener, later) = if first_l >= first_d {
+        (true, first_l)
+    } else {
+        (false, first_d)
+    };
+    (later > reference.0).then(|| Forming {
+        listener,
+        first_t: later,
+        fraction: ((reference.1 - later.max(reference.0)) / window_secs).clamp(0.0, 1.0),
+    })
 }
 
 /// The forming row's `why`: which buffer and how far.
