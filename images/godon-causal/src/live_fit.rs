@@ -1093,13 +1093,31 @@ const ABSENT_PARAM: &str = "unknown";
 /// The rows for the group's buffers the caller found absent from the evaluation — a
 /// tender with rows but none over the reference window: one row per param of its
 /// latest row (one, `ABSENT_PARAM`, when it carries none), `cusum` None, `forming`
-/// None, the `why` from `absent_why`.
+/// None, the `why` from `absent_why`. The tender is the stream's key — never the
+/// buffer's own name, which the engine fills as `group/tender`.
 fn absent_rows(
-    absent: &[&TenderBuffer<StreamRow>],
+    absent: &[(&str, &TenderBuffer<StreamRow>)],
     reference: (f64, f64),
 ) -> Vec<RelationshipAlarm> {
-    let _ = (absent, reference, ABSENT_PARAM, absent_why);
-    todo!("the absent dial's rows — not yet implemented")
+    let mut out = Vec::new();
+    for (tender, tbuf) in absent {
+        let latest = tbuf.last().expect("a listed buffer has a row");
+        let mut params: Vec<String> = latest.dials.keys().cloned().collect();
+        if params.is_empty() {
+            params.push(ABSENT_PARAM.to_string());
+        }
+        let why = absent_why(tbuf, reference);
+        for param in params {
+            out.push(RelationshipAlarm {
+                dial_tender: tender.to_string(),
+                dial_param: param,
+                cusum: None,
+                why: Some(why.clone()),
+                forming: None,
+            });
+        }
+    }
+    out
 }
 
 /// Evaluate the alarm for one listener against the group: the reference fit over the
@@ -1225,7 +1243,7 @@ pub fn alarm_group(
     // is in the view (a buffer with no row at all is a tender the engine never heard
     // of: it cannot be listed — the rounds know it through the api)
     let absent: Vec<RelationshipAlarm> = {
-        let silent: Vec<&TenderBuffer<StreamRow>> = stream
+        let silent: Vec<(&str, &TenderBuffer<StreamRow>)> = stream
             .iter()
             .filter(|((g, tender), tbuf)| {
                 g == group
@@ -1233,7 +1251,7 @@ pub fn alarm_group(
                     && !tbuf.is_empty()
                     && !first.relationships.iter().any(|r| &r.dial_tender == tender)
             })
-            .map(|(_, tbuf)| tbuf)
+            .map(|((_, tender), tbuf)| (tender.as_str(), tbuf))
             .collect();
         if silent.is_empty() {
             Vec::new()
@@ -3806,12 +3824,12 @@ mod tests {
     fn a_dial_silent_over_the_window_is_listed_and_says_so() {
         let w = Wants::default();
         let (full, _) = fly(2.0, 480.0, None);
-        // Tender 4 stopped publishing at 300 s and tender 5 began after the window:
-        // at now ≈ 350 the reference window [260, 320) holds nothing of either — not
-        // a column, no relationship — and the evaluation lists both, each with the
-        // row that says why
+        // Tender 4 stopped publishing at 250 s — before the window's start — and
+        // tender 5 began after it: at now ≈ 350 the reference window [260, 320)
+        // holds nothing of either — not a column, no relationship — and the
+        // evaluation lists both, each with the row that says why
         let mut stream = until(&full, 350.0);
-        let last = silent_from(&mut stream, 4, 300.0);
+        let last = silent_from(&mut stream, 4, 250.0);
         let began = joined_from(&mut stream, 5, 325.0);
         let listener = tender(0);
         let ga = alarm_group(&stream, "g", &listener, None, &w, 1.0).expect("rows");

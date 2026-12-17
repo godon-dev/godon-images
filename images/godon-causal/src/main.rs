@@ -6136,12 +6136,13 @@ mod alarm_tests {
         assert!(v["alarms"].as_array().unwrap().is_empty());
         assert_eq!(state.alarms.read().await.len(), 0);
 
-        // ABSENCE: tender 4 went silent at 280 s — the map's window [290, 350) holds
-        // nothing of it either, and the view still carries its row, saying why
+        // ABSENCE: tender 4 went silent at 250 s — neither the reference window
+        // [260, 320) nor the map's [290, 350) holds a row of it, and the view still
+        // carries its row, saying why
         let state = Arc::new(AppState::new(TrialReader::from_env()));
         let mut stream = until(&stream, 350.0);
         let buf = stream.get_mut(&("g".to_string(), tender(4))).unwrap();
-        let rows: Vec<StreamRow> = buf.window(f64::NEG_INFINITY, 280.0);
+        let rows: Vec<StreamRow> = buf.window(f64::NEG_INFINITY, 250.0);
         *buf = TenderBuffer::new(tender(4), usize::MAX, f64::INFINITY);
         for r in rows {
             buf.push(r);
