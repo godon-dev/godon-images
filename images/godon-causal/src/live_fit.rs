@@ -1696,9 +1696,10 @@ pub fn alarm_group(
                         .to_string()
                 }),
                 forming: None,
-                // the murmur's by-products: filled when the derivation lands (GREEN)
-                gain: None,
-                sigma: None,
+                // the murmur's by-products: the reference fit's gain and the unit in
+                // force, handed to the dial's page from this same evaluation
+                gain: gain_old.is_finite().then_some(gain_old),
+                sigma: Some(f.sigma_short),
             });
         }
         relationships.extend(absent.iter().cloned());
@@ -1807,8 +1808,10 @@ pub fn crossings(ga: &GroupAlarm) -> Vec<Alarm> {
         .collect()
 }
 
-/// The crossings every listener in the group has on one dial — what the walk view of
-/// that dial's tender asks. The dial's own tender is not a listener of itself.
+/// The crossings every listener in the group has on one dial — the checks' variant
+/// of the walk view's read: the door itself now reads the extended evaluation
+/// ([`alarms_for_dial_read`]), the checks keep the crossings alone.
+#[cfg(test)]
 pub fn alarms_for_dial(
     stream: &Buffers,
     group: &str,
@@ -1868,7 +1871,6 @@ impl Murmur {
 /// One live relationship's by-products, as the alarm's evaluation read them — the
 /// dial's page reads these from the same pass that latches the crossings, never from
 /// a second evaluation.
-#[allow(dead_code)] // the shape waits for GREEN — the checks reach it, the door does not yet
 #[derive(Debug, Clone, PartialEq)]
 pub struct MurmurInput {
     /// The listener whose reference fit read this relationship.
@@ -1898,16 +1900,60 @@ pub struct MurmurInput {
 /// exceeds the ceiling the murmur is refused with its numbers. A declared band (a
 /// wish's band, a guardrail, the own band over the own slope) would replace σ_r —
 /// none exists yet; that seam is named in the module docs, not built here.
-#[allow(dead_code)] // the shape waits for GREEN — the checks reach it, the door does not yet
-pub fn murmur_of(_inputs: &[MurmurInput], _wants: &Wants, _k: f64) -> Murmur {
-    todo!("the murmur's derivation — the GREEN commit")
+pub fn murmur_of(inputs: &[MurmurInput], wants: &Wants, k: f64) -> Murmur {
+    let x = wants.notice_within_secs;
+    let mut floor: Option<f64> = None;
+    let mut ceiling: Option<f64> = None;
+    // the relationship whose floor binds — its n names the rate the refusal reads
+    let mut binding_n = 0.0f64;
+    for r in inputs {
+        // still forming (no gain, no unit), or numbers the derivation cannot
+        // divide by: skipped
+        if !(r.gain.is_finite() && r.gain != 0.0)
+            || !(r.sigma.is_finite() && r.sigma > 0.0)
+            || !(r.rate.is_finite() && r.rate > 0.0)
+        {
+            continue;
+        }
+        let g = r.gain.abs();
+        let n = r.rate * x;
+        let floor_r = k * r.sigma / (g * n.sqrt());
+        let ceiling_r = r.sigma / g;
+        if floor.is_none_or(|f| floor_r > f) {
+            floor = Some(floor_r);
+            binding_n = n;
+        }
+        if ceiling.is_none_or(|c| ceiling_r < c) {
+            ceiling = Some(ceiling_r);
+        }
+    }
+    let (Some(floor), Some(ceiling)) = (floor, ceiling) else {
+        // none live: both null, nothing refused — the murmur has not started
+        return Murmur::none();
+    };
+    if floor > ceiling {
+        Murmur {
+            delta: None,
+            floor: Some(floor),
+            ceiling: Some(ceiling),
+            refusal: Some(format!(
+                "floor {floor:.4} > ceiling {ceiling:.4}: the alarm needs k² samples within X at this rate — n = {binding_n:.1}"
+            )),
+        }
+    } else {
+        Murmur {
+            delta: Some(ceiling),
+            floor: Some(floor),
+            ceiling: Some(ceiling),
+            refusal: None,
+        }
+    }
 }
 
 /// [`alarms_for_dial`]'s one evaluation, extended: the crossings AND the murmur's
 /// by-products the same pass already holds, plus the idle pause the evaluated
 /// listeners' own parameters allow. The dial's page reads all of it from this single
 /// read — never a second evaluation.
-#[allow(dead_code)] // the shape waits for GREEN — the checks reach it, the door does not yet
 #[derive(Debug, Clone, PartialEq)]
 pub struct DialAlarmRead {
     /// The crossings on this dial, as before.
@@ -1922,7 +1968,6 @@ pub struct DialAlarmRead {
 
 /// The dial's one read: every listener's evaluation over the group, the crossings
 /// latched from it, and the murmur's numbers carried out of the very same pass.
-#[allow(dead_code)] // the shape waits for GREEN — the checks reach it, the door does not yet
 pub fn alarms_for_dial_read(
     stream: &Buffers,
     group: &str,
