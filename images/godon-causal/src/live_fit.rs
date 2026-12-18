@@ -4686,12 +4686,13 @@ mod tests {
     fn page_idle_pause_prefers_the_own_evaluation_and_falls_back_to_the_group() {
         let w = Wants::default();
         // the values built from the derivation, never literals — and the literals
-        // this world gives: at 3 moving columns the chip term binds (60/14 ≈ 4.29,
-        // the fit's need 60/12 = 5.0, the alarm's ≈ 3.4) → 4.0; at 7 the fit's need
-        // binds (60/28 ≈ 2.14) → 2.0
+        // this world gives: at 3 moving columns the ALARM's term binds (X/(d+1) ≈
+        // 3.4 — d ≈ 7.8 samples at rate 2, 30 relationships; the fit's need 60/12
+        // = 5.0, the chip 60/14 ≈ 4.29) → 3.0; at 7 the fit's need binds
+        // (60/28 ≈ 2.14) → 2.0
         let own = FitParams::derive(&w, 1.0, 2.0, 0.0, 3, 30).idle_pause_secs;
         let seven = FitParams::derive(&w, 1.0, 2.0, 0.0, 7, 30).idle_pause_secs;
-        assert_eq!(own, Some(4.0), "the chip term binds at 3 columns");
+        assert_eq!(own, Some(3.0), "the alarm's term binds at 3 columns");
         assert_eq!(seven, Some(2.0), "the fit's need binds at 7 columns");
         assert_eq!(
             page_idle_pause(own, [seven.unwrap()]),
