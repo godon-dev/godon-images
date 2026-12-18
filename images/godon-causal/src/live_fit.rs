@@ -1817,7 +1817,23 @@ pub fn alarms_for_dial(
     wants: &Wants,
     k: f64,
 ) -> Vec<Alarm> {
-    alarms_for_dial_read(stream, group, dial_tender, dial_param, wants, k).crossings
+    let mut listeners: Vec<String> = stream
+        .keys()
+        .filter(|(g, t)| g == group && t != dial_tender)
+        .filter(|(g, t)| {
+            stream
+                .get(&(g.clone(), t.clone()))
+                .is_some_and(|b| !b.is_empty())
+        })
+        .map(|(_, t)| t.clone())
+        .collect();
+    listeners.sort();
+    listeners
+        .iter()
+        .filter_map(|l| alarm_group(stream, group, l, None, wants, k))
+        .flat_map(|g| crossings(&g))
+        .filter(|a| a.dial_tender == dial_tender && a.dial_param == dial_param)
+        .collect()
 }
 
 /// The murmur's derived ripple for one dial — what the dial's page publishes.
@@ -1852,6 +1868,7 @@ impl Murmur {
 /// One live relationship's by-products, as the alarm's evaluation read them — the
 /// dial's page reads these from the same pass that latches the crossings, never from
 /// a second evaluation.
+#[allow(dead_code)] // the shape waits for GREEN — the checks reach it, the door does not yet
 #[derive(Debug, Clone, PartialEq)]
 pub struct MurmurInput {
     /// The listener whose reference fit read this relationship.
@@ -1881,6 +1898,7 @@ pub struct MurmurInput {
 /// exceeds the ceiling the murmur is refused with its numbers. A declared band (a
 /// wish's band, a guardrail, the own band over the own slope) would replace σ_r —
 /// none exists yet; that seam is named in the module docs, not built here.
+#[allow(dead_code)] // the shape waits for GREEN — the checks reach it, the door does not yet
 pub fn murmur_of(_inputs: &[MurmurInput], _wants: &Wants, _k: f64) -> Murmur {
     todo!("the murmur's derivation — the GREEN commit")
 }
@@ -1889,6 +1907,7 @@ pub fn murmur_of(_inputs: &[MurmurInput], _wants: &Wants, _k: f64) -> Murmur {
 /// by-products the same pass already holds, plus the idle pause the evaluated
 /// listeners' own parameters allow. The dial's page reads all of it from this single
 /// read — never a second evaluation.
+#[allow(dead_code)] // the shape waits for GREEN — the checks reach it, the door does not yet
 #[derive(Debug, Clone, PartialEq)]
 pub struct DialAlarmRead {
     /// The crossings on this dial, as before.
@@ -1903,6 +1922,7 @@ pub struct DialAlarmRead {
 
 /// The dial's one read: every listener's evaluation over the group, the crossings
 /// latched from it, and the murmur's numbers carried out of the very same pass.
+#[allow(dead_code)] // the shape waits for GREEN — the checks reach it, the door does not yet
 pub fn alarms_for_dial_read(
     stream: &Buffers,
     group: &str,
