@@ -4470,7 +4470,7 @@ async fn walk_view(
     let hold = live_fit::hold_secs(&wants);
     let found = {
         let stream = state.stream.read().await;
-        live_fit::alarms_for_dial(
+        live_fit::alarms_for_dial_read(
             &stream,
             &group,
             &sender_id,
@@ -4480,7 +4480,11 @@ async fn walk_view(
         )
     };
     let now = wall_now();
-    let fresh = state.alarms.write().await.observe(found, hold, now);
+    let fresh = state
+        .alarms
+        .write()
+        .await
+        .observe(found.crossings, hold, now);
     for a in &fresh {
         info!("{}", live_fit::alarm_line(a));
     }
@@ -4532,8 +4536,8 @@ async fn walk_view(
         refinement_level,
         &entries,
         aimed.as_ref(),
-        &live_fit::Murmur::none(),
-        None,
+        &found.murmur,
+        found.idle_pause_secs,
     ))
 }
 
