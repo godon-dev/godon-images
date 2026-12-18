@@ -177,8 +177,27 @@ impl FitParams {
             delay_secs_2sigma,
             meets_notice,
             window_capped: need_secs > wants.max_window_secs,
-            // the idle pause: derived here, one derivation — GREEN commit
-            idle_pause_secs: None,
+            // the idle pause: the slowest cadence that still gives the alarm and the
+            // fit what they need within X and W — three terms, every one from numbers
+            // this derivation already holds: the alarm's own (X/(d+1), absent when
+            // the 2σ move is at or below k), the fit's need (W/(min samples per
+            // column × columns)) and the chip rule (W holds at least two of the
+            // slowest pattern: W/(2·P_max)). Floored DOWN to whole 0.5 s slices —
+            // the slice the robots already keep. None before the first evaluation:
+            // no columns, nothing to pace — the robots' fallback covers it.
+            idle_pause_secs: if columns == 0 {
+                None
+            } else {
+                let mut terms = vec![
+                    wants.max_window_secs / (wants.min_samples_per_column as f64 * columns as f64),
+                    wants.max_window_secs / (2.0 * wants.slowest_pattern_trials as f64),
+                ];
+                if let Some(d) = delay_samples_2sigma {
+                    terms.push(wants.notice_within_secs / (d + 1.0));
+                }
+                let raw = terms.iter().copied().fold(f64::INFINITY, f64::min);
+                (raw.is_finite() && raw > 0.0).then(|| (raw * 2.0).floor() / 2.0)
+            },
         }
     }
 }
