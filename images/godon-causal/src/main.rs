@@ -4250,12 +4250,17 @@ pub(crate) fn self_receiver_entry(
 /// walker is a pure function of this view — no RAM state to lose.
 /// `aimed` is the residual alarm's level list for this dial (keeping chain 2),
 /// present while an alarm on it stands — it outranks the rota; `None` otherwise.
+/// `murmur` is the derived ripple this dial may tap at rest and `idle_pause_secs`
+/// the derived wait between the resting trials (PR 4) — both null before the
+/// first fit.
 pub(crate) fn assemble_walk_view(
     sender_id: &str,
     param: &str,
     refinement_level: u32,
     entries: &[crate::probe_curves::CurveEntry],
     aimed: Option<&serde_json::Value>,
+    murmur: &crate::live_fit::Murmur,
+    idle_pause_secs: Option<f64>,
 ) -> serde_json::Value {
     let curves: Vec<serde_json::Value> = entries
         .iter()
@@ -4276,6 +4281,8 @@ pub(crate) fn assemble_walk_view(
         "refinement_level": refinement_level,
         "curves": curves,
         "aimed": aimed,
+        "murmur": murmur,
+        "idle_pause_secs": idle_pause_secs,
     })
 }
 
@@ -4525,6 +4532,8 @@ async fn walk_view(
         refinement_level,
         &entries,
         aimed.as_ref(),
+        &live_fit::Murmur::none(),
+        None,
     ))
 }
 
@@ -5528,16 +5537,36 @@ mod tests {
             mk_entry("S", "R1", "param_1", "objective_0", vec![50.0]),
             mk_entry("OTHER", "R1", "param_0", "objective_0", vec![0.0]),
         ];
-        let view = assemble_walk_view("S", "param_0", 2, &entries, None);
+        let view = assemble_walk_view(
+            "S",
+            "param_0",
+            2,
+            &entries,
+            None,
+            &crate::live_fit::Murmur::none(),
+            None,
+        );
         assert_eq!(view["refinement_level"], 2);
         assert!(view["aimed"].is_null(), "no alarm, nothing aimed");
+        assert!(
+            view["murmur"]["delta"].is_null() && view["idle_pause_secs"].is_null(),
+            "the page's shape carries the murmur and the pause, null before a fit"
+        );
         // an alarm's level list rides the page beside the curves
         let aimed = serde_json::json!({
             "dial": "param_0",
             "levels": [25.0, 50.0, 75.0],
             "reason": "RESIDUAL ALARM: R1 <- S",
         });
-        let with = assemble_walk_view("S", "param_0", 2, &entries, Some(&aimed));
+        let with = assemble_walk_view(
+            "S",
+            "param_0",
+            2,
+            &entries,
+            Some(&aimed),
+            &crate::live_fit::Murmur::none(),
+            None,
+        );
         assert_eq!(with["aimed"], aimed);
         assert_eq!(
             with["curves"].as_array().unwrap().len(),
@@ -6167,5 +6196,41 @@ mod alarm_tests {
         );
         assert!(why.ends_with(&format!("{last:.1}")), "{why}");
         assert_eq!(v["alarm"]["forming"], 0);
+    }
+
+    #[tokio::test]
+    async fn the_walk_view_page_carries_murmur_and_idle_pause_secs_and_null_before_the_first_fit() {
+        // before the first fit: an empty stream — the page's shape carries both, nulls
+        // across, nothing aimed
+        let state = Arc::new(AppState::new(TrialReader::from_env()));
+        let v = walk_view(State(state.clone()), Path(tender(0)), walk_query("g")).await;
+        assert!(v["aimed"].is_null());
+        assert!(v["murmur"]["delta"].is_null(), "{}", v["murmur"]);
+        assert!(v["murmur"]["floor"].is_null(), "{}", v["murmur"]);
+        assert!(v["murmur"]["ceiling"].is_null(), "{}", v["murmur"]);
+        assert!(v["murmur"]["refusal"].is_null(), "{}", v["murmur"]);
+        assert!(v["idle_pause_secs"].is_null(), "{}", v["idle_pause_secs"]);
+
+        // the bench world flown: the page derives both — the ripple is the ceiling,
+        // the pause the order's figure
+        let state = seeded().await;
+        let v = walk_view(State(state.clone()), Path(tender(0)), walk_query("g")).await;
+        let m = &v["murmur"];
+        let delta = m["delta"]
+            .as_f64()
+            .expect("the murmur derives on the bench");
+        assert!(delta.is_finite() && delta > 0.0, "{m}");
+        assert_eq!(
+            m["delta"], m["ceiling"],
+            "the admissible ripple is the ceiling: {m}"
+        );
+        let floor = m["floor"].as_f64().expect("the floor is on the page");
+        assert!(floor <= delta, "{m}");
+        assert!(
+            m["refusal"].is_null(),
+            "the bench's floor fits under its ceiling: {m}"
+        );
+        let pause = v["idle_pause_secs"].as_f64().expect("the pause derives");
+        assert_eq!(pause, 2.0, "the order's figure: {pause}");
     }
 }

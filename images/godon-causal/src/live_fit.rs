@@ -17,6 +17,19 @@
 //! Nothing here moves a dial and nothing here writes: read-only on the buffers. The
 //! alarm (the CUSUM fed the score, the aimed round) and the murmur arrived and arrive
 //! in their own PRs.
+//!
+//! The murmur (the derived ripple, PR 4): every dial at rest taps a tiny pattern, so
+//! every link is measured continuously from the first window on. The dial's page
+//! derives the admissible ripple from the reference fits the alarm already reads —
+//! per live relationship `listener <- dial`, a floor (the least ripple whose fitted
+//! gain stands k bars from zero within X) and a ceiling (the largest that stays under
+//! one σ per sample on that listener); the dial's floor is the max over its listeners,
+//! its ceiling the min, and the ripple published is the ceiling — refused with its
+//! numbers when the floor exceeds it. The idle pause (the slowest cadence that still
+//! gives the alarm and the fit what they need within X and W) is a field of
+//! [`FitParams`]. The ceiling is the unit σ today; a DECLARED band (a wish's band, a
+//! guardrail, the own band over the own slope) replaces σ when one exists — none
+//! exists yet, and that seam is not this PR's.
 
 use std::collections::BTreeMap;
 
@@ -43,6 +56,10 @@ pub struct Wants {
     /// The murmur's chip — one full pattern of the slowest dial, in seconds; W holds at
     /// least two.
     pub chip_secs: f64,
+    /// The slowest murmur pattern the tender's index can name — the robots' patterns
+    /// run periods 2..=7 trials. The chip rule "W holds at least two" of that slowest
+    /// pattern reads `W / (2 · this)` in the idle pause's derivation.
+    pub slowest_pattern_trials: u64,
 }
 
 impl Default for Wants {
@@ -53,6 +70,7 @@ impl Default for Wants {
             min_samples_per_column: 4,
             max_window_secs: 60.0,
             chip_secs: 3.0,
+            slowest_pattern_trials: 7,
         }
     }
 }
@@ -86,6 +104,13 @@ pub struct FitParams {
     pub meets_notice: Option<bool>,
     /// The fit's need (samples per column) exceeded the window ceiling: the bars say so.
     pub window_capped: bool,
+    /// The idle pause a resting tender waits between its murmur's trials — the
+    /// slowest cadence that still gives the alarm and the fit what they need within
+    /// X and W: `min(X/(d+1), W/(min_samples_per_column·columns),
+    /// W/(2·slowest_pattern_trials))`, floored DOWN to whole 0.5 s slices (the slice
+    /// the robots already keep); `None` before the first evaluation (no columns —
+    /// the robots' fallback covers it).
+    pub idle_pause_secs: Option<f64>,
 }
 
 impl FitParams {
@@ -152,6 +177,8 @@ impl FitParams {
             delay_secs_2sigma,
             meets_notice,
             window_capped: need_secs > wants.max_window_secs,
+            // the idle pause: derived here, one derivation — GREEN commit
+            idle_pause_secs: None,
         }
     }
 }
@@ -964,6 +991,16 @@ pub struct RelationshipAlarm {
     /// the window not yet seen from its start by both buffers; `None` when the
     /// reference is whole (live) or the row is not a relationship the alarm scores.
     pub forming: Option<f64>,
+    /// The reference fit's gain for this relationship, as the evaluation read it —
+    /// the murmur's by-product handed to the dial's page in the same pass (kept off
+    /// the wire: the fit view's shape is not this PR's). `None` on every row that
+    /// has no live relationship behind it.
+    #[serde(skip)]
+    pub gain: Option<f64>,
+    /// The unit in force when the relationship was read — the reference window's
+    /// scatter, the alarm's σ. The murmur's other by-product.
+    #[serde(skip)]
+    pub sigma: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -1114,6 +1151,8 @@ fn absent_rows(
                 cusum: None,
                 why: Some(why.clone()),
                 forming: None,
+                gain: None,
+                sigma: None,
             });
         }
     }
@@ -1304,6 +1343,8 @@ pub fn alarm_group(
                 cusum,
                 why: Some(why.to_string()),
                 forming: None,
+                gain: None,
+                sigma: None,
             };
             // FORMING: the reference window not yet seen from its start by both buffers
             // — a cross relationship has no CUSUM until the window is whole, and the
@@ -1327,6 +1368,8 @@ pub fn alarm_group(
                     cusum: None,
                     why: Some(forming_why(&forming)),
                     forming: Some(forming.fraction),
+                    gain: None,
+                    sigma: None,
                 });
                 continue;
             }
@@ -1444,6 +1487,8 @@ pub fn alarm_group(
                             .to_string(),
                     ),
                     forming: None,
+                    gain: None,
+                    sigma: None,
                 });
                 continue;
             }
@@ -1651,6 +1696,9 @@ pub fn alarm_group(
                         .to_string()
                 }),
                 forming: None,
+                // the murmur's by-products: filled when the derivation lands (GREEN)
+                gain: None,
+                sigma: None,
             });
         }
         relationships.extend(absent.iter().cloned());
@@ -1769,6 +1817,100 @@ pub fn alarms_for_dial(
     wants: &Wants,
     k: f64,
 ) -> Vec<Alarm> {
+    alarms_for_dial_read(stream, group, dial_tender, dial_param, wants, k).crossings
+}
+
+/// The murmur's derived ripple for one dial — what the dial's page publishes.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Murmur {
+    /// The admissible ripple: the ceiling (σ/|ĝ|, the min over the dial's live
+    /// listeners) when the floor fits under it; `None` when refused or not derivable.
+    pub delta: Option<f64>,
+    /// The floor — the least ripple every listener's alarm can see within X.
+    pub floor: Option<f64>,
+    /// The ceiling — the largest ripple that stays tiny (under one σ per sample) on
+    /// every listener.
+    pub ceiling: Option<f64>,
+    /// Why no ripple is admissible, with the numbers, when the floor exceeds the
+    /// ceiling; `None` otherwise (also when no relationship is live yet — nothing
+    /// refused, the murmur has simply not started).
+    pub refusal: Option<String>,
+}
+
+impl Murmur {
+    /// The page's murmur before any derivation: nulls across.
+    pub fn none() -> Murmur {
+        Murmur {
+            delta: None,
+            floor: None,
+            ceiling: None,
+            refusal: None,
+        }
+    }
+}
+
+/// One live relationship's by-products, as the alarm's evaluation read them — the
+/// dial's page reads these from the same pass that latches the crossings, never from
+/// a second evaluation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MurmurInput {
+    /// The listener whose reference fit read this relationship.
+    pub listener: String,
+    /// The reference fit's gain, reading units per dial unit.
+    pub gain: f64,
+    /// The unit in force — the reference window's scatter (the alarm's σ).
+    pub sigma: f64,
+    /// The listener's effective row rate — the rate the alarm counts.
+    pub rate: f64,
+}
+
+/// The murmur's derivation, per dial (the order's chain-2 letter; the build spec's
+/// design (1)). Per live relationship r (listener ← dial), from the reference fits
+/// the alarm already reads:
+/// - `floor_r = k · σ_r / (|ĝ_r| · √(rate_r · X))` — the least ripple whose fitted
+///   gain stands k bars from zero within X (PR 2d's n = rate·X);
+/// - `ceiling_r = σ_r / |ĝ_r|` — its effect on that listener stays under one σ_r per
+///   sample ("tiny").
+///
+/// The dial's floor is the max over its listeners (every listener must see it), the
+/// ceiling the min (on every listener it stays tiny). The published ripple is the
+/// CEILING, not the floor: every step above the floor tightens the bars and shortens
+/// the detection, and the cost — the murmur's own noise inside the walker's rounds —
+/// is bounded by "under one σ per sample, zero-mean over the pattern". A relationship
+/// still forming (no gain, no unit) is skipped; none live → all null. When the floor
+/// exceeds the ceiling the murmur is refused with its numbers. A declared band (a
+/// wish's band, a guardrail, the own band over the own slope) would replace σ_r —
+/// none exists yet; that seam is named in the module docs, not built here.
+pub fn murmur_of(_inputs: &[MurmurInput], _wants: &Wants, _k: f64) -> Murmur {
+    todo!("the murmur's derivation — the GREEN commit")
+}
+
+/// [`alarms_for_dial`]'s one evaluation, extended: the crossings AND the murmur's
+/// by-products the same pass already holds, plus the idle pause the evaluated
+/// listeners' own parameters allow. The dial's page reads all of it from this single
+/// read — never a second evaluation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DialAlarmRead {
+    /// The crossings on this dial, as before.
+    pub crossings: Vec<Alarm>,
+    /// The derived ripple for this dial, from the same reference fits.
+    pub murmur: Murmur,
+    /// The slowest idle pause the evaluated listeners' parameters allow — the min
+    /// over them (every listener must be fed within X and W); `None` before the
+    /// first evaluation.
+    pub idle_pause_secs: Option<f64>,
+}
+
+/// The dial's one read: every listener's evaluation over the group, the crossings
+/// latched from it, and the murmur's numbers carried out of the very same pass.
+pub fn alarms_for_dial_read(
+    stream: &Buffers,
+    group: &str,
+    dial_tender: &str,
+    dial_param: &str,
+    wants: &Wants,
+    k: f64,
+) -> DialAlarmRead {
     let mut listeners: Vec<String> = stream
         .keys()
         .filter(|(g, t)| g == group && t != dial_tender)
@@ -1780,12 +1922,41 @@ pub fn alarms_for_dial(
         .map(|(_, t)| t.clone())
         .collect();
     listeners.sort();
-    listeners
-        .iter()
-        .filter_map(|l| alarm_group(stream, group, l, None, wants, k))
-        .flat_map(|g| crossings(&g))
-        .filter(|a| a.dial_tender == dial_tender && a.dial_param == dial_param)
-        .collect()
+    let mut found: Vec<Alarm> = Vec::new();
+    let mut inputs: Vec<MurmurInput> = Vec::new();
+    let mut pause: Option<f64> = None;
+    for l in &listeners {
+        let Some(ga) = alarm_group(stream, group, l, None, wants, k) else {
+            continue;
+        };
+        found.extend(
+            crossings(&ga)
+                .into_iter()
+                .filter(|a| a.dial_tender == dial_tender && a.dial_param == dial_param),
+        );
+        if let Some(p) = ga.params.as_ref().and_then(|p| p.idle_pause_secs) {
+            pause = Some(pause.map_or(p, |q| q.min(p)));
+        }
+        for f in &ga.fits {
+            for r in &f.relationships {
+                if r.dial_tender == dial_tender && r.dial_param == dial_param && r.cusum.is_some() {
+                    if let (Some(gain), Some(sigma)) = (r.gain, r.sigma) {
+                        inputs.push(MurmurInput {
+                            listener: (*l).clone(),
+                            gain,
+                            sigma,
+                            rate: ga.params.as_ref().map_or(0.0, |p| p.rate_eff),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    DialAlarmRead {
+        crossings: found,
+        murmur: murmur_of(&inputs, wants, k),
+        idle_pause_secs: pause,
+    }
 }
 
 /// The log line — one per episode:
@@ -4159,5 +4330,229 @@ mod tests {
             .collect();
         assert_eq!(dirs, vec!["up", "down"], "both stand, the newest first");
         assert_eq!(latch.len(), 2);
+    }
+
+    // ─── The murmur and the idle pause (PR 4, Lane A) ───────────────────────
+
+    #[test]
+    fn murmur_interval_is_null_while_every_relationship_is_forming() {
+        let w = Wants::default();
+        // read at 150 s: the reference window is [60, 120) and every listener's
+        // rows begin inside it — all of the dial's relationships are still
+        // forming, nothing is live, and the page derives nothing: nulls across,
+        // nothing refused (the murmur has simply not started)
+        let (full, _) = fly_world(&World::mesh(), 2.0, 480.0, None, None, None);
+        let stream = until(&full, 150.0);
+        let read = alarms_for_dial_read(&stream, "g", &tender(0), "param_0", &w, 1.0);
+        assert!(read.crossings.is_empty());
+        let m = read.murmur;
+        assert!(m.delta.is_none(), "{m:?}");
+        assert!(m.floor.is_none(), "{m:?}");
+        assert!(m.ceiling.is_none(), "{m:?}");
+        assert!(m.refusal.is_none(), "{m:?}");
+    }
+
+    /// The oracle the murmur tests read: per listener, the SAME reference fits the
+    /// alarm reads — gain, unit and rate straight from the fit view's numbers,
+    /// liveness from the alarm's own read. Never literals.
+    fn murmur_oracle(stream: &Buffers, w: &Wants, k: f64) -> Vec<(String, f64, f64, f64, f64)> {
+        // (listener, gain, sigma, rate_eff, floor_r) with ceiling_r = sigma/|gain|
+        let mut out = Vec::new();
+        for l in 1..N {
+            let listener = tender(l);
+            let ga = alarm_group(stream, "g", &listener, None, w, k).expect("rows");
+            assert!(ga.error.is_none(), "{listener}: {:?}", ga.error);
+            assert!(
+                ga.fits
+                    .iter()
+                    .flat_map(|f| &f.relationships)
+                    .any(|r| r.dial_tender == tender(0) && r.cusum.is_some()),
+                "{listener}: the dial's relationship is live"
+            );
+            let v = view(stream, "g", &listener, None, w, k);
+            let rate_eff = v["params"]["rate_eff"].as_f64().expect("rate_eff");
+            let f0 = &v["fits"][0];
+            let sigma = f0["sigma_short"].as_f64().expect("sigma_short");
+            let rels = f0["relationships"].as_array().unwrap();
+            let r0 = rels
+                .iter()
+                .find(|r| r["dial_tender"] == tender(0))
+                .expect("the dial's relationship in the fit view");
+            let gain = r0["gain"].as_f64().expect("gain");
+            assert!(gain != 0.0, "{listener}: gain {gain}");
+            let floor = k * sigma / (gain.abs() * (rate_eff * w.notice_within_secs).sqrt());
+            out.push((listener, gain, sigma, rate_eff, floor));
+        }
+        out
+    }
+
+    #[test]
+    fn murmur_floor_is_k_sigma_over_gain_root_rate_x_and_the_ceiling_sigma_over_gain() {
+        let w = Wants::default();
+        let (full, _) = fly(2.0, 456.0, None);
+        let stream = until(&full, 450.0);
+        let read = alarms_for_dial_read(&stream, "g", &tender(0), "param_0", &w, 1.0);
+        assert!(read.murmur.refusal.is_none(), "{:?}", read.murmur.refusal);
+        let mut floor = f64::NEG_INFINITY;
+        let mut ceiling = f64::INFINITY;
+        for (listener, gain, sigma, rate_eff, floor_r) in murmur_oracle(&stream, &w, 1.0) {
+            let ceiling_r = sigma / gain.abs();
+            floor = floor.max(floor_r);
+            ceiling = ceiling.min(ceiling_r);
+            eprintln!("{listener}: gain {gain:.5} sigma {sigma:.5} rate {rate_eff:.3} floor {floor_r:.4} ceiling {ceiling_r:.4}");
+        }
+        let m = &read.murmur;
+        assert!(
+            (m.floor.expect("floor") - floor).abs() < 1e-9,
+            "{} vs {floor}",
+            m.floor.unwrap()
+        );
+        assert!(
+            (m.ceiling.expect("ceiling") - ceiling).abs() < 1e-9,
+            "{} vs {ceiling}",
+            m.ceiling.unwrap()
+        );
+        assert_eq!(
+            m.delta,
+            Some(ceiling),
+            "the admissible ripple is the ceiling"
+        );
+    }
+
+    #[test]
+    fn the_murmur_is_refused_with_numbers_when_the_floor_exceeds_the_ceiling() {
+        let w = Wants::default();
+        let (full, _) = fly(2.0, 456.0, None);
+        let stream = until(&full, 450.0);
+        // k large enough that k/√(rate·X) > 1 on the bench's rate — the alarm's
+        // own k in force, far from a 2σ move
+        let k = 10.0;
+        // the binding listener: the one whose floor is the max; its n = rate·X
+        let mut best = (String::new(), f64::NEG_INFINITY, 0.0);
+        for (listener, _, _, rate_eff, floor_r) in murmur_oracle(&stream, &w, k) {
+            let n = rate_eff * w.notice_within_secs;
+            if floor_r > best.1 {
+                best = (listener, floor_r, n);
+            }
+        }
+        assert!(
+            k * k > best.2,
+            "the premise: k² = {} above the binding n = {:.1}",
+            k * k,
+            best.2
+        );
+        let read = alarms_for_dial_read(&stream, "g", &tender(0), "param_0", &w, k);
+        let m = read.murmur;
+        assert!(m.delta.is_none(), "{m:?}");
+        let floor = m.floor.expect("the floor is on the row");
+        let ceiling = m.ceiling.expect("the ceiling is on the row");
+        assert!(floor > ceiling, "{floor} vs {ceiling}");
+        let refusal = m.refusal.expect("the refusal says why");
+        assert!(refusal.contains(&format!("floor {floor:.4}")), "{refusal}");
+        assert!(
+            refusal.contains(&format!("ceiling {ceiling:.4}")),
+            "{refusal}"
+        );
+        assert!(refusal.contains(&format!("n = {:.1}", best.2)), "{refusal}");
+        eprintln!("{refusal}");
+    }
+
+    #[test]
+    fn the_dial_s_interval_spans_all_its_listeners() {
+        // the mesh's gain cascade: the smallest gain binds the floor, the largest
+        // binds the ceiling — two DIFFERENT listeners, each with its own σ/ĝ
+        let w = Wants::default();
+        let (full, _) = fly(2.0, 456.0, None);
+        let stream = until(&full, 450.0);
+        let read = alarms_for_dial_read(&stream, "g", &tender(0), "param_0", &w, 1.0);
+        let m = &read.murmur;
+        let floor = m.floor.expect("floor");
+        let ceiling = m.ceiling.expect("ceiling");
+        let mut floors: Vec<(String, f64)> = Vec::new();
+        let mut ceilings: Vec<(String, f64)> = Vec::new();
+        for (listener, gain, sigma, _rate, floor_r) in murmur_oracle(&stream, &w, 1.0) {
+            floors.push((listener.clone(), floor_r));
+            ceilings.push((listener, sigma / gain.abs()));
+        }
+        let (fwho, fmax) = floors
+            .iter()
+            .cloned()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        let (cwho, cmin) = ceilings
+            .iter()
+            .cloned()
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        assert!((floor - fmax).abs() < 1e-9, "{floor} vs {fmax}");
+        assert!((ceiling - cmin).abs() < 1e-9, "{ceiling} vs {cmin}");
+        assert_ne!(
+            fwho, cwho,
+            "two different listeners bind the two ends: floor from {fwho}, ceiling from {cwho}"
+        );
+    }
+
+    #[test]
+    fn fit_params_carry_the_idle_pause_floored_to_whole_slices() {
+        let w = Wants::default();
+        // the bench's own numbers: 2 rows/s, 7 columns, 30 relationships
+        let p = FitParams::derive(&w, 1.0, 2.0, 0.0, 7, 30);
+        let d = p.delay_samples_2sigma.expect("a 2σ move is above k = 1");
+        let term_alarm = w.notice_within_secs / (d + 1.0);
+        let term_fit = w.max_window_secs / (w.min_samples_per_column as f64 * 7.0);
+        let term_chip = w.max_window_secs / (2.0 * w.slowest_pattern_trials as f64);
+        let raw = term_alarm.min(term_fit).min(term_chip);
+        assert_eq!(
+            p.idle_pause_secs,
+            Some((raw * 2.0).floor() / 2.0),
+            "the three terms: alarm {term_alarm:.4}, fit {term_fit:.4}, chip {term_chip:.4}"
+        );
+        // the bench's shape: a raw ≈ 2.14 floored to whole 0.5 s slices is 2.0
+        assert_eq!(
+            p.idle_pause_secs,
+            Some(2.0),
+            "terms: {term_alarm:.4} {term_fit:.4} {term_chip:.4}"
+        );
+        // the 2σ move at or below k: the alarm's term is ABSENT, the pause still derives
+        let p2 = FitParams::derive(&w, 2.0, 2.0, 0.0, 7, 30);
+        assert!(
+            p2.delay_samples_2sigma.is_none(),
+            "{:?}",
+            p2.delay_samples_2sigma
+        );
+        let raw2 = term_fit.min(term_chip);
+        assert_eq!(
+            p2.idle_pause_secs,
+            Some((raw2 * 2.0).floor() / 2.0),
+            "the alarm's term absent: fit {term_fit:.4}, chip {term_chip:.4}"
+        );
+        // no columns: nothing to pace — None before the first evaluation
+        let p0 = FitParams::derive(&w, 1.0, 2.0, 0.0, 0, 30);
+        assert_eq!(p0.idle_pause_secs, None);
+    }
+
+    #[test]
+    fn the_bench_pause_is_two_seconds() {
+        let w = Wants::default();
+        let (full, _) = fly(2.0, 456.0, None);
+        let stream = until(&full, 450.0);
+        let read = alarms_for_dial_read(&stream, "g", &tender(0), "param_0", &w, 1.0);
+        let pause = read
+            .idle_pause_secs
+            .expect("the bench evaluates, the pause derives");
+        // the order's figure (the STATE's idle-window paragraph). Never adjust a
+        // term to meet it — print the three terms and fail.
+        let p = alarm_group(&stream, "g", &tender(1), None, &w, 1.0)
+            .unwrap()
+            .params
+            .unwrap();
+        let d = p.delay_samples_2sigma.expect("d");
+        let terms = format!(
+            "alarm {:.4} fit {:.4} chip {:.4}",
+            w.notice_within_secs / (d + 1.0),
+            w.max_window_secs / (w.min_samples_per_column as f64 * 7.0),
+            w.max_window_secs / (2.0 * w.slowest_pattern_trials as f64),
+        );
+        assert_eq!(pause, 2.0, "the bench's pause: {terms}");
     }
 }
