@@ -1980,9 +1980,8 @@ pub fn murmur_of(inputs: &[MurmurInput], wants: &Wants, k: f64) -> Murmur {
 /// the alarm's term is the only per-tender term — else the group's slowest pause
 /// (a late joiner, a restarted tender: nothing useful of its own yet), else `None`
 /// (no evaluation anywhere).
-#[allow(dead_code)] // the read cites it in the pause's GREEN commit
-pub fn page_idle_pause(_own: Option<f64>, _others: impl IntoIterator<Item = f64>) -> Option<f64> {
-    todo!("the pause's selection — GREEN")
+pub fn page_idle_pause(own: Option<f64>, others: impl IntoIterator<Item = f64>) -> Option<f64> {
+    own.or_else(|| others.reduce(f64::min))
 }
 
 /// [`alarms_for_dial`]'s one evaluation, extended: the crossings AND the murmur's
@@ -1995,14 +1994,15 @@ pub struct DialAlarmRead {
     pub crossings: Vec<Alarm>,
     /// The derived ripple for this dial, from the same reference fits.
     pub murmur: Murmur,
-    /// The slowest idle pause the evaluated listeners' parameters allow — the min
-    /// over them (every listener must be fed within X and W); `None` before the
-    /// first evaluation.
+    /// The page tender's own idle pause — its rows feed its own fit, so its own
+    /// evaluation paces it; the group's slowest pause when its evaluation yields
+    /// none yet (a late joiner, a restarted tender); `None` before any evaluation.
     pub idle_pause_secs: Option<f64>,
 }
 
-/// The dial's one read: every listener's evaluation over the group, the crossings
-/// latched from it, and the murmur's numbers carried out of the very same pass.
+/// The dial's one read: every other tender's evaluation over the group (the crossings
+/// latched from it, the murmur's numbers), and the page tender's own evaluation for
+/// the pause its page publishes.
 pub fn alarms_for_dial_read(
     stream: &Buffers,
     group: &str,
@@ -2024,7 +2024,9 @@ pub fn alarms_for_dial_read(
     listeners.sort();
     let mut found: Vec<Alarm> = Vec::new();
     let mut inputs: Vec<MurmurInput> = Vec::new();
-    let mut pause: Option<f64> = None;
+    // the group's slowest pause — the fallback for a tender whose own evaluation
+    // yields nothing yet (a late joiner, a restarted one)
+    let mut others: Vec<f64> = Vec::new();
     for l in &listeners {
         let Some(ga) = alarm_group(stream, group, l, None, wants, k) else {
             continue;
@@ -2035,7 +2037,7 @@ pub fn alarms_for_dial_read(
                 .filter(|a| a.dial_tender == dial_tender && a.dial_param == dial_param),
         );
         if let Some(p) = ga.params.as_ref().and_then(|p| p.idle_pause_secs) {
-            pause = Some(pause.map_or(p, |q| q.min(p)));
+            others.push(p);
         }
         for f in &ga.fits {
             for r in &f.relationships {
@@ -2052,10 +2054,16 @@ pub fn alarms_for_dial_read(
             }
         }
     }
+    // the pause paces the page tender's OWN rows, which feed its OWN fit — its own
+    // evaluation, the group's min when it has none yet
+    let own = alarm_group(stream, group, dial_tender, None, wants, k)
+        .as_ref()
+        .and_then(|ga| ga.params.as_ref())
+        .and_then(|p| p.idle_pause_secs);
     DialAlarmRead {
         crossings: found,
         murmur: murmur_of(&inputs, wants, k),
-        idle_pause_secs: pause,
+        idle_pause_secs: page_idle_pause(own, others),
     }
 }
 
