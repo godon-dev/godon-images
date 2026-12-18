@@ -1946,7 +1946,7 @@ pub fn murmur_of(inputs: &[MurmurInput], wants: &Wants, k: f64) -> Murmur {
             floor: Some(floor),
             ceiling: Some(ceiling),
             refusal: Some(format!(
-                "floor {floor:.4} > ceiling {ceiling:.4}: the alarm needs k² samples within X at this rate — n = {binding_n:.1}"
+                "floor {floor:.4} > ceiling {ceiling:.4}: the alarm needs k² samples within X — k² = {:.1} against n = {binding_n:.1} at the binding listener; or the listeners' ceilings spread", k * k
             )),
         }
     } else {
