@@ -41,7 +41,6 @@ pub type Buffers = BTreeMap<(String, String), TenderBuffer<StreamRow>>;
 /// The murmur's slice — the robots' `WATCH_SLICE_SECS`: the wake door's latency, the
 /// one number the system already derives. The idle pause is published in whole
 /// slices of this size, never below one; the robots' lane cites it.
-#[allow(dead_code)] // the derivation cites it in the slice's GREEN commit
 pub const IDLE_PAUSE_SLICE_SECS: f64 = 0.5;
 
 /// The two wants (§4) and the fit's own needs, as the engine is given them. The wants are
@@ -188,9 +187,10 @@ impl FitParams {
             // this derivation already holds: the alarm's own (X/(d+1), absent when
             // the 2σ move is at or below k), the fit's need (W/(min samples per
             // column × columns)) and the chip rule (W holds at least two of the
-            // slowest pattern: W/(2·P_max)). Floored DOWN to whole 0.5 s slices —
-            // the slice the robots already keep. None before the first evaluation:
-            // no columns, nothing to pace — the robots' fallback covers it.
+            // slowest pattern: W/(2·P_max)). Floored DOWN to whole slices — the
+            // robots' own (IDLE_PAUSE_SLICE_SECS) — and never below one. None before
+            // the first evaluation: no columns, nothing to pace — the robots'
+            // fallback covers it.
             idle_pause_secs: if columns == 0 {
                 None
             } else {
@@ -202,7 +202,10 @@ impl FitParams {
                     terms.push(wants.notice_within_secs / (d + 1.0));
                 }
                 let raw = terms.iter().copied().fold(f64::INFINITY, f64::min);
-                (raw.is_finite() && raw > 0.0).then(|| (raw * 2.0).floor() / 2.0)
+                (raw.is_finite() && raw > 0.0).then(|| {
+                    ((raw / IDLE_PAUSE_SLICE_SECS).floor() * IDLE_PAUSE_SLICE_SECS)
+                        .max(IDLE_PAUSE_SLICE_SECS)
+                })
             },
         }
     }
