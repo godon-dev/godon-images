@@ -1981,7 +1981,7 @@ pub fn murmur_of(inputs: &[MurmurInput], wants: &Wants, k: f64) -> Murmur {
 /// (a late joiner, a restarted tender: nothing useful of its own yet), else `None`
 /// (no evaluation anywhere).
 pub fn page_idle_pause(own: Option<f64>, others: impl IntoIterator<Item = f64>) -> Option<f64> {
-    own.or_else(|| others.reduce(f64::min))
+    own.or_else(|| others.into_iter().reduce(f64::min))
 }
 
 /// [`alarms_for_dial`]'s one evaluation, extended: the crossings AND the murmur's
