@@ -4437,8 +4437,9 @@ mod tests {
     }
 
     /// The oracle the murmur tests read: per listener, the SAME reference fits the
-    /// alarm reads — gain, unit and rate straight from the fit view's numbers,
-    /// liveness from the alarm's own read. Never literals.
+    /// alarm reads — `fit_group_at` capped at the alarm's own reference window (the
+    /// plain fit view reads a different window: whole buffer, not [now−X−W, now−X)),
+    /// gain, unit and rate straight from that fit. Never literals.
     fn murmur_oracle(stream: &Buffers, w: &Wants, k: f64) -> Vec<(String, f64, f64, f64, f64)> {
         // (listener, gain, sigma, rate_eff, floor_r) with ceiling_r = sigma/|gain|
         let mut out = Vec::new();
@@ -4446,6 +4447,7 @@ mod tests {
             let listener = tender(l);
             let ga = alarm_group(stream, "g", &listener, None, w, k).expect("rows");
             assert!(ga.error.is_none(), "{listener}: {:?}", ga.error);
+            let (_, ref_end) = ga.reference;
             assert!(
                 ga.fits
                     .iter()
@@ -4453,16 +4455,22 @@ mod tests {
                     .any(|r| r.dial_tender == tender(0) && r.cusum.is_some()),
                 "{listener}: the dial's relationship is live"
             );
-            let v = view(stream, "g", &listener, None, w, k);
-            let rate_eff = v["params"]["rate_eff"].as_f64().expect("rate_eff");
-            let f0 = &v["fits"][0];
-            let sigma = f0["sigma_short"].as_f64().expect("sigma_short");
-            let rels = f0["relationships"].as_array().unwrap();
-            let r0 = rels
+            let gf = fit_group_at(stream, "g", &listener, w, k, Some(ref_end))
+                .unwrap_or_else(|| panic!("{listener}: the reference fit"));
+            let params = gf.params.expect("params");
+            let rate_eff = params.rate_eff;
+            let f0 = gf
+                .fits
                 .iter()
-                .find(|r| r["dial_tender"] == tender(0))
-                .expect("the dial's relationship in the fit view");
-            let gain = r0["gain"].as_f64().expect("gain");
+                .find(|f| f.error.is_none())
+                .expect("the reference fit ran");
+            let sigma = f0.sigma_short;
+            let r0 = f0
+                .relationships
+                .iter()
+                .find(|r| r.dial_tender == tender(0))
+                .expect("the dial's relationship in the reference fit");
+            let gain = r0.gain;
             assert!(gain != 0.0, "{listener}: gain {gain}");
             let floor = k * sigma / (gain.abs() * (rate_eff * w.notice_within_secs).sqrt());
             out.push((listener, gain, sigma, rate_eff, floor));
