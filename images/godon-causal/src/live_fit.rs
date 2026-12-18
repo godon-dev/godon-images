@@ -38,6 +38,12 @@ use crate::stream_fit::{self, StreamRow, TenderBuffer};
 /// The stream as the buffers hold it, keyed (group, tender).
 pub type Buffers = BTreeMap<(String, String), TenderBuffer<StreamRow>>;
 
+/// The murmur's slice — the robots' `WATCH_SLICE_SECS`: the wake door's latency, the
+/// one number the system already derives. The idle pause is published in whole
+/// slices of this size, never below one; the robots' lane cites it.
+#[allow(dead_code)] // the derivation cites it in the slice's GREEN commit
+pub const IDLE_PAUSE_SLICE_SECS: f64 = 0.5;
+
 /// The two wants (§4) and the fit's own needs, as the engine is given them. The wants are
 /// instance-wide policy vars; until the stream rows carry them, the view takes them from
 /// its query and defaults to the ruled values (X = 30 s, Y = 1 per hour, 2026-12-03).
@@ -1967,6 +1973,16 @@ pub fn murmur_of(inputs: &[MurmurInput], wants: &Wants, k: f64) -> Murmur {
             refusal: None,
         }
     }
+}
+
+/// The idle pause a dial's page publishes, from the pieces the read already holds:
+/// the tender's OWN evaluation when it yields one — its rows feed its own fit, and
+/// the alarm's term is the only per-tender term — else the group's slowest pause
+/// (a late joiner, a restarted tender: nothing useful of its own yet), else `None`
+/// (no evaluation anywhere).
+#[allow(dead_code)] // the read cites it in the pause's GREEN commit
+pub fn page_idle_pause(_own: Option<f64>, _others: impl IntoIterator<Item = f64>) -> Option<f64> {
+    todo!("the pause's selection — GREEN")
 }
 
 /// [`alarms_for_dial`]'s one evaluation, extended: the crossings AND the murmur's
@@ -4546,6 +4562,8 @@ mod tests {
             "{refusal}"
         );
         assert!(refusal.contains(&format!("n = {:.1}", best.2)), "{refusal}");
+        // both causes named: the rate's (k² against n) and the listeners' spread
+        assert!(refusal.contains("k² = 100.0"), "{refusal}");
         eprintln!("{refusal}");
     }
 
@@ -4621,6 +4639,14 @@ mod tests {
         // no columns: nothing to pace — None before the first evaluation
         let p0 = FitParams::derive(&w, 1.0, 2.0, 0.0, 0, 30);
         assert_eq!(p0.idle_pause_secs, None);
+        // a raw under one slice (the fit's need 60/124 ≈ 0.48): never below one slice
+        let p31 = FitParams::derive(&w, 1.0, 2.0, 0.0, 31, 30);
+        assert_eq!(
+            p31.idle_pause_secs,
+            Some(IDLE_PAUSE_SLICE_SECS),
+            "the fit's need {:.4} under one slice",
+            w.max_window_secs / (w.min_samples_per_column as f64 * 31.0)
+        );
     }
 
     #[test]
@@ -4646,5 +4672,73 @@ mod tests {
             w.max_window_secs / (2.0 * w.slowest_pattern_trials as f64),
         );
         assert_eq!(pause, 2.0, "the bench's pause: {terms}");
+    }
+
+    #[test]
+    fn page_idle_pause_prefers_the_own_evaluation_and_falls_back_to_the_group() {
+        let w = Wants::default();
+        // the values built from the derivation, never literals — and the literals
+        // this world gives: at 3 moving columns the chip term binds (60/14 ≈ 4.29,
+        // the fit's need 60/12 = 5.0, the alarm's ≈ 3.4) → 4.0; at 7 the fit's need
+        // binds (60/28 ≈ 2.14) → 2.0
+        let own = FitParams::derive(&w, 1.0, 2.0, 0.0, 3, 30).idle_pause_secs;
+        let seven = FitParams::derive(&w, 1.0, 2.0, 0.0, 7, 30).idle_pause_secs;
+        assert_eq!(own, Some(4.0), "the chip term binds at 3 columns");
+        assert_eq!(seven, Some(2.0), "the fit's need binds at 7 columns");
+        assert_eq!(
+            page_idle_pause(own, [seven.unwrap()]),
+            own,
+            "the tender's own evaluation, not the group's min"
+        );
+        assert_eq!(
+            page_idle_pause(None, [seven.unwrap()]),
+            Some(2.0),
+            "no own: the group's slowest pause"
+        );
+        assert_eq!(
+            page_idle_pause(None, std::iter::empty::<f64>()),
+            None,
+            "no evaluation anywhere: None"
+        );
+    }
+
+    #[test]
+    fn a_tender_without_rows_is_paced_by_its_group() {
+        let w = Wants::default();
+        let (full, _) = fly(2.0, 456.0, None);
+        let stream = until(&full, 450.0);
+        // its own evaluation whole — on the bench every evaluation coincides, so the
+        // two 2.0s below come from different sources (its own vs the group's min);
+        // the selection's proof is `page_idle_pause_prefers_the_own_evaluation…`
+        let read = alarms_for_dial_read(&stream, "g", &tender(N - 1), "param_0", &w, 1.0);
+        assert_eq!(read.idle_pause_secs, Some(2.0), "its own");
+        // the page tender gone — its own evaluation is None, the group's min paces
+        // it. A seventh member (rows from 400 s, inside the reference windows, as a
+        // late joiner arrives) keeps the group's fits at six moving columns, so the
+        // group's min stays 2.0 as written
+        let mut stream = stream;
+        stream.remove(&("g".to_string(), tender(N - 1)));
+        let mut joiner = TenderBuffer::new(tender(6), usize::MAX, f64::INFINITY);
+        let mut t = 400.0;
+        let mut k = 0i64;
+        while t < 450.0 {
+            let d = if k % 2 == 0 { 52.0 } else { 48.0 };
+            joiner.push(StreamRow {
+                trial: k + 1,
+                t,
+                dials: [("param_0".to_string(), d)].into_iter().collect(),
+                readings: [("objective_0".to_string(), d + 0.01)]
+                    .into_iter()
+                    .collect(),
+                ..blank(&tender(6))
+            });
+            t += 0.3;
+            k += 1;
+        }
+        stream.insert(("g".to_string(), tender(6)), joiner);
+        let read = alarms_for_dial_read(&stream, "g", &tender(N - 1), "param_0", &w, 1.0);
+        assert_eq!(read.idle_pause_secs, Some(2.0), "paced by its group");
+        assert_eq!(read.murmur, Murmur::none(), "nobody hears the dial");
+        assert!(read.crossings.is_empty());
     }
 }

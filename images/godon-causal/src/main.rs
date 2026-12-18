@@ -6236,5 +6236,13 @@ mod alarm_tests {
         );
         let pause = v["idle_pause_secs"].as_f64().expect("the pause derives");
         assert_eq!(pause, 2.0, "the order's figure: {pause}");
+        // the top node — nobody hears its dial; its own evaluation paces its page
+        let top = walk_view(State(state.clone()), Path(tender(N - 1)), walk_query("g")).await;
+        assert_eq!(
+            top["idle_pause_secs"].as_f64(),
+            Some(2.0),
+            "the top node's page: {}",
+            top["idle_pause_secs"]
+        );
     }
 }
