@@ -1834,8 +1834,8 @@ pub fn crossings(ga: &GroupAlarm) -> Vec<Alarm> {
 }
 
 /// The crossings every listener in the group has on one dial — the checks' variant
-/// of the walk view's read: the door itself now reads the extended evaluation
-/// ([`alarms_for_dial_read`]), the checks keep the crossings alone.
+/// of the walk view's read: the door itself reads the extended evaluation
+/// ([`alarms_for_dial_read`]), the checks take the crossings out of that same read.
 #[cfg(test)]
 pub fn alarms_for_dial(
     stream: &Buffers,
@@ -1845,23 +1845,7 @@ pub fn alarms_for_dial(
     wants: &Wants,
     k: f64,
 ) -> Vec<Alarm> {
-    let mut listeners: Vec<String> = stream
-        .keys()
-        .filter(|(g, t)| g == group && t != dial_tender)
-        .filter(|(g, t)| {
-            stream
-                .get(&(g.clone(), t.clone()))
-                .is_some_and(|b| !b.is_empty())
-        })
-        .map(|(_, t)| t.clone())
-        .collect();
-    listeners.sort();
-    listeners
-        .iter()
-        .filter_map(|l| alarm_group(stream, group, l, None, wants, k))
-        .flat_map(|g| crossings(&g))
-        .filter(|a| a.dial_tender == dial_tender && a.dial_param == dial_param)
-        .collect()
+    alarms_for_dial_read(stream, group, dial_tender, dial_param, wants, k).crossings
 }
 
 /// The murmur's derived ripple for one dial — what the dial's page publishes.
