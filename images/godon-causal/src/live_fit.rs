@@ -5207,8 +5207,8 @@ mod tests {
     /// own word.
     fn unheard_world() -> World {
         let mut world = World::mesh();
-        for l in 1..N {
-            world.strength[l][0] = 1e-5;
+        for row in world.strength.iter_mut().skip(1) {
+            row[0] = 1e-5;
         }
         world
     }
