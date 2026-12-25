@@ -63,8 +63,12 @@ pub struct Wants {
     pub chip_secs: f64,
     /// The slowest murmur pattern the tender's index can name — the robots' patterns
     /// run periods 2..=7 trials. The chip rule "W holds at least two" of that slowest
-    /// pattern reads `W / (2 · this)` in the idle pause's derivation.
     pub slowest_pattern_trials: u64,
+    /// H: the horizon over which the fit KEEPS a gain — the buffer's age bound
+    /// (`STREAM_MAX_AGE_SECS`, 1,200 s). The murmur's floor counts rate·H: the
+    /// hum's job is holding the gain over the horizon the fit actually keeps,
+    /// not identifying it within the alarm's notice deadline X (ruled 12-21).
+    pub hold_horizon_secs: f64,
 }
 
 impl Default for Wants {
@@ -76,7 +80,66 @@ impl Default for Wants {
             max_window_secs: 60.0,
             chip_secs: 3.0,
             slowest_pattern_trials: 7,
+            hold_horizon_secs: stream_fit::STREAM_MAX_AGE_SECS,
         }
+    }
+}
+
+/// The completion memory (ruled 12-21): per relationship, the listener's-clock
+/// instant at which its reference FIRST became identifiable, remembered while
+/// it stays so and spent the moment it does not — the next completion carries
+/// a new instant. Per (group, listener, reading, dial tender, dial param): a
+/// tender with two moving params completes them independently, and one param's
+/// held state must never spend the sibling's instant. Alongside it, the edge's
+/// best bars-from-zero ever read (the cover view's `walk_bar` — a property of
+/// what the walk can do to the edge, kept across completions). Owned by the
+/// page's state; the evaluation itself stays pure (`alarm_group` runs with a
+/// throwaway, `alarm_group_with` records).
+type CompletionKey = (String, String, String, String, String);
+
+#[derive(Debug, Default)]
+pub struct Completions {
+    first: std::collections::HashMap<CompletionKey, f64>,
+    best: std::collections::HashMap<CompletionKey, f64>,
+}
+
+impl Completions {
+    /// Observe one relationship: identifiable → its first instant (remembered
+    /// or newly stamped); not → `None`, and the memory is spent.
+    pub fn observe(
+        &mut self,
+        key: CompletionKey,
+        identifiable: bool,
+        now: Option<f64>,
+    ) -> Option<f64> {
+        if !identifiable {
+            self.first.remove(&key);
+            return None;
+        }
+        let now = now?;
+        Some(*self.first.entry(key).or_insert(now))
+    }
+
+    /// The remembered instant, `None` while never-completed or held (the
+    /// checks read the memory back).
+    #[cfg(test)]
+    pub fn at(&self, key: &CompletionKey) -> Option<f64> {
+        self.first.get(key).copied()
+    }
+
+    /// Note the read's bars-from-zero; the best ever seen is kept (finite
+    /// reads only — a degenerate bar says nothing about the edge).
+    pub fn note_bars(&mut self, key: CompletionKey, bars: f64) {
+        if !bars.is_finite() {
+            return;
+        }
+        let best = self.best.entry(key).or_insert(bars);
+        *best = best.max(bars);
+    }
+
+    /// The edge's best bars-from-zero ever read, `None` before any scored read.
+    pub fn best_bar(&self, key: &CompletionKey) -> Option<f64> {
+        self.best.get(key).copied()
     }
 }
 
@@ -1015,6 +1078,17 @@ pub struct RelationshipAlarm {
     pub dial_param: String,
     pub cusum: Option<CusumState>,
     pub why: Option<String>,
+    /// THE COMPLETION RULE (ruled 12-21): a flip of the reference gain would move
+    /// the residual at least k·σ per sample — |gain| ≥ k·√n/2 bars from zero,
+    /// the CUSUM's own requirement — with the window's samples at least the fit's
+    /// minimum: the fit's own word that the relationship is ALARMABLE. A state,
+    /// never a clock: false → the CUSUM holds (no count, no alarm on a guess);
+    /// true → it counts.
+    pub identifiable: bool,
+    /// When this relationship first became identifiable (the listener's clock),
+    /// remembered while it stays so; `None` while it is not — "never" is a
+    /// declared outcome, published as null.
+    pub complete_at: Option<f64>,
     /// The fraction of the reference window observed while it is still forming —
     /// the window not yet seen from its start by both buffers; `None` when the
     /// reference is whole (live) or the row is not a relationship the alarm scores.
@@ -1178,6 +1252,8 @@ fn absent_rows(
                 dial_param: param,
                 cusum: None,
                 why: Some(why.clone()),
+                identifiable: false,
+                complete_at: None,
                 forming: None,
                 gain: None,
                 sigma: None,
@@ -1197,6 +1273,29 @@ pub fn alarm_group(
     reading: Option<&str>,
     wants: &Wants,
     k: f64,
+) -> Option<GroupAlarm> {
+    // the pure read: a throwaway memory — nothing remembered, nothing spent
+    alarm_group_with(
+        stream,
+        group,
+        listener,
+        reading,
+        wants,
+        k,
+        &mut Completions::default(),
+    )
+}
+
+/// [`alarm_group`] with the completion memory: every relationship's first
+/// identifiable instant is remembered here (the page owns the memory).
+pub fn alarm_group_with(
+    stream: &Buffers,
+    group: &str,
+    listener: &str,
+    reading: Option<&str>,
+    wants: &Wants,
+    k: f64,
+    completions: &mut Completions,
 ) -> Option<GroupAlarm> {
     let key = (group.to_string(), listener.to_string());
     let buf = stream.get(&key)?;
@@ -1365,15 +1464,31 @@ pub fn alarm_group(
         for (bi, m) in columns.iter().enumerate() {
             let rel = &first.relationships[bi];
             let this = &f.relationships[bi];
+            // before the completion rule: not identifiable, no instant
             let named = |cusum: Option<CusumState>, why: &str| RelationshipAlarm {
                 dial_tender: rel.dial_tender.clone(),
                 dial_param: rel.dial_param.clone(),
                 cusum,
                 why: Some(why.to_string()),
+                identifiable: false,
+                complete_at: None,
                 forming: None,
                 gain: None,
                 sigma: None,
             };
+            // after it: the reference is identifiable — the instant is remembered
+            let scored_named =
+                |cusum: Option<CusumState>, why: &str, at: Option<f64>| RelationshipAlarm {
+                    dial_tender: rel.dial_tender.clone(),
+                    dial_param: rel.dial_param.clone(),
+                    cusum,
+                    why: Some(why.to_string()),
+                    identifiable: true,
+                    complete_at: at,
+                    forming: None,
+                    gain: None,
+                    sigma: None,
+                };
             // FORMING: the reference window not yet seen from its start by both buffers
             // — a cross relationship has no CUSUM until the window is whole, and the
             // row says which buffer and how far (the own dial is never scored)
@@ -1395,6 +1510,8 @@ pub fn alarm_group(
                     dial_param: rel.dial_param.clone(),
                     cusum: None,
                     why: Some(forming_why(&forming)),
+                    identifiable: false,
+                    complete_at: None,
                     forming: Some(forming.fraction),
                     gain: None,
                     sigma: None,
@@ -1434,7 +1551,64 @@ pub fn alarm_group(
                 ));
                 continue;
             }
+            // THE COMPLETION RULE (ruled 12-21) — a state, never a clock: the CUSUM
+            // counts only on a relationship whose reference the fit itself calls
+            // ALARMABLE: a flip of the gain (+g → −g) would move the residual by
+            // 2·|g|·x̃ per sample, and the CUSUM's sums grow only on shifts ≥ k·σ.
+            // With bar ≈ σ/(x̃·√n), that is |gain| ≥ k·√n/2 bars from zero — the
+            // CUSUM's own requirement, n cancelling in the physics; a plain k bars
+            // let a true-zero edge through on a third of the reads by noise (the
+            // test found it). The window also holds the fit's minimum samples per
+            // column. Read on THIS reference fit (the short window), never on a long
+            // held statistic. False → held, and "never" is a declared outcome (the
+            // walk owns that edge).
+            let key: CompletionKey = (
+                group.to_string(),
+                listener.to_string(),
+                f.reading.clone(),
+                rel.dial_tender.clone(),
+                rel.dial_param.clone(),
+            );
+            let bars = if this.bar.is_finite() && this.bar > 0.0 {
+                this.gain.abs() / this.bar
+            } else if this.bar == 0.0 && this.gain != 0.0 {
+                f64::INFINITY
+            } else {
+                0.0
+            };
+            completions.note_bars(key.clone(), bars);
+            let samples_ok =
+                (f.n as f64) >= (wants.min_samples_per_column as f64) * (f.p as f64).max(1.0);
+            let needed_bars = k * (f.n as f64).sqrt() / 2.0;
+            if !(bars >= needed_bars && samples_ok) {
+                completions.observe(key, false, None);
+                relationships.push(RelationshipAlarm {
+                    dial_tender: rel.dial_tender.clone(),
+                    dial_param: rel.dial_param.clone(),
+                    cusum: None,
+                    why: Some(
+                        format!(
+                            "incomplete: |gain| {:.5} stands {:.2} bars from zero, under the {:.1} a flip needs to move the residual k = {k} per sample over {} samples{} — the reference is not yet alarmable; the CUSUM holds until it is",
+                            this.gain.abs(),
+                            bars,
+                            needed_bars,
+                            f.n,
+                            if samples_ok { "" } else { " and the window holds fewer samples than the fit needs" }
+                        ),
+                    ),
+                    identifiable: false,
+                    complete_at: None,
+                    forming: None,
+                    // the cover view's raw material — the gain the gate read and
+                    // the unit in force, kept even while the gate holds: t_r is
+                    // the weak edges' story, and those are exactly the held ones
+                    gain: this.gain.is_finite().then_some(this.gain),
+                    sigma: Some(f.sigma_short),
+                });
+                continue;
+            }
             let gain_old = this.gain;
+            let complete_at = completions.observe(key, true, Some(now));
             // The partial test: this dial held at its REFERENCE gain, every other
             // moving column re-fitted freely over the detection window. What the
             // others cannot explain — whichever of them moved — is this dial's
@@ -1481,9 +1655,10 @@ pub fn alarm_group(
                 match stream_fit::fit(&x_rows, &x_col) {
                     Ok(p) => p.residual,
                     Err(e) => {
-                        relationships.push(named(
+                        relationships.push(scored_named(
                             None,
                             &format!("the dial's fit on the other dials over the detection window: {e:?}"),
+                            complete_at,
                         ));
                         continue;
                     }
@@ -1514,6 +1689,8 @@ pub fn alarm_group(
                         "no excitation over the detection window: the dial did not move apart from the others"
                             .to_string(),
                     ),
+                    identifiable: true,
+                    complete_at,
                     forming: None,
                     gain: None,
                     sigma: None,
@@ -1537,9 +1714,10 @@ pub fn alarm_group(
             let partial = match stream_fit::fit(&rows, &y_prime) {
                 Ok(p) => p,
                 Err(e) => {
-                    relationships.push(named(
+                    relationships.push(scored_named(
                         None,
                         &format!("the other dials' fit over the detection window: {e:?}"),
+                        complete_at,
                     ));
                     continue;
                 }
@@ -1702,6 +1880,8 @@ pub fn alarm_group(
             relationships.push(RelationshipAlarm {
                 dial_tender: rel.dial_tender.clone(),
                 dial_param: rel.dial_param.clone(),
+                identifiable: true,
+                complete_at,
                 cusum: Some(CusumState {
                     k,
                     h,
@@ -1898,8 +2078,10 @@ pub struct MurmurInput {
 /// The murmur's derivation, per dial (the order's chain-2 letter; the build spec's
 /// design (1)). Per live relationship r (listener ← dial), from the reference fits
 /// the alarm already reads:
-/// - `floor_r = k · σ_r / (|ĝ_r| · √(rate_r · X))` — the least ripple whose fitted
-///   gain stands k bars from zero within X (PR 2d's n = rate·X);
+/// - `floor_r = k · σ_r / (|ĝ_r| · √(rate_r · H))` — the least ripple whose fitted
+///   gain stands k bars from zero over H, the horizon the fit KEEPS a gain (the
+///   buffer's age bound; ruled 12-21 — the hum holds, it does not identify within
+///   the alarm's notice deadline X, which is why X is no longer the n here);
 /// - `ceiling_r = σ_r / |ĝ_r|` — its effect on that listener stays under one σ_r per
 ///   sample ("tiny").
 ///
@@ -1913,7 +2095,7 @@ pub struct MurmurInput {
 /// wish's band, a guardrail, the own band over the own slope) would replace σ_r —
 /// none exists yet; that seam is named in the module docs, not built here.
 pub fn murmur_of(inputs: &[MurmurInput], wants: &Wants, k: f64) -> Murmur {
-    let x = wants.notice_within_secs;
+    let h = wants.hold_horizon_secs;
     let mut floor: Option<f64> = None;
     let mut ceiling: Option<f64> = None;
     // the relationship whose floor binds — its n names the rate the refusal reads
@@ -1928,7 +2110,7 @@ pub fn murmur_of(inputs: &[MurmurInput], wants: &Wants, k: f64) -> Murmur {
             continue;
         }
         let g = r.gain.abs();
-        let n = r.rate * x;
+        let n = r.rate * h;
         let floor_r = k * r.sigma / (g * n.sqrt());
         let ceiling_r = r.sigma / g;
         if floor.is_none_or(|f| floor_r > f) {
@@ -1949,7 +2131,7 @@ pub fn murmur_of(inputs: &[MurmurInput], wants: &Wants, k: f64) -> Murmur {
             floor: Some(floor),
             ceiling: Some(ceiling),
             refusal: Some(format!(
-                "floor {floor:.4} > ceiling {ceiling:.4}: the alarm needs k² samples within X — k² = {:.1} against n = {binding_n:.1} at the binding listener; or the listeners' ceilings spread", k * k
+                "floor {floor:.4} > ceiling {ceiling:.4}: the floor counts the hold horizon H = {h:.0} s — k² = {:.1} against n = {binding_n:.1} at the binding listener; or the listeners' ceilings spread", k * k
             )),
         }
     } else {
@@ -1990,6 +2172,7 @@ pub struct DialAlarmRead {
 /// The dial's one read: every other tender's evaluation over the group (the crossings
 /// latched from it, the murmur's numbers), and the page tender's own evaluation for
 /// the pause its page publishes.
+#[cfg(test)]
 pub fn alarms_for_dial_read(
     stream: &Buffers,
     group: &str,
@@ -1997,6 +2180,28 @@ pub fn alarms_for_dial_read(
     dial_param: &str,
     wants: &Wants,
     k: f64,
+) -> DialAlarmRead {
+    // the pure read: a throwaway memory
+    alarms_for_dial_read_with(
+        stream,
+        group,
+        dial_tender,
+        dial_param,
+        wants,
+        k,
+        &mut Completions::default(),
+    )
+}
+
+/// [`alarms_for_dial_read`] with the completion memory (the page owns it).
+pub fn alarms_for_dial_read_with(
+    stream: &Buffers,
+    group: &str,
+    dial_tender: &str,
+    dial_param: &str,
+    wants: &Wants,
+    k: f64,
+    completions: &mut Completions,
 ) -> DialAlarmRead {
     let mut listeners: Vec<String> = stream
         .keys()
@@ -2015,7 +2220,7 @@ pub fn alarms_for_dial_read(
     // yields nothing yet (a late joiner, a restarted one)
     let mut others: Vec<f64> = Vec::new();
     for l in &listeners {
-        let Some(ga) = alarm_group(stream, group, l, None, wants, k) else {
+        let Some(ga) = alarm_group_with(stream, group, l, None, wants, k, completions) else {
             continue;
         };
         found.extend(
@@ -2052,6 +2257,170 @@ pub fn alarms_for_dial_read(
         murmur: murmur_of(&inputs, wants, k),
         idle_pause_secs: page_idle_pause(own, others),
     }
+}
+
+/// The cover view (the design's §1a): what covers which edge, and for how
+/// long. Read doors only — nothing here writes a knob; the law stays the only
+/// writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CoverBy {
+    /// The murmur admissible on the dial — the hum covers the edge.
+    Hum,
+    /// The edge completed while the dial's murmur was refused: a bigger push
+    /// moved it — the walk's round. The hum never identifies here.
+    Walk,
+    /// Never completed — the declared outcome, published as nulls beside it.
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct CoverRow {
+    pub listener: String,
+    pub reading: String,
+    pub dial_tender: String,
+    pub dial_param: String,
+    pub by: CoverBy,
+    pub complete_at: Option<f64>,
+    /// The hum's hold time (k·σ/(|ĝ|·δ))²/rate at the dial's published ripple;
+    /// null on a refused dial — the floor exceeds the ceiling at H, the hum
+    /// never identifies — and where the row carries no readable gain.
+    pub t_r: Option<f64>,
+    /// The edge's best bars-from-zero ever read — what the walk's rounds have
+    /// made of it.
+    pub walk_bar: Option<f64>,
+}
+
+/// One relationship's word on its cover, from quantities the read already
+/// holds: never → none; complete on a refused dial → walk (a safe ripple was
+/// not what moved it); complete under an admissible murmur → hum, with the
+/// hold time the formula names.
+pub fn cover_classify(
+    complete_at: Option<f64>,
+    delta: Option<f64>,
+    gain: Option<f64>,
+    sigma: Option<f64>,
+    rate: f64,
+    k: f64,
+) -> (CoverBy, Option<f64>) {
+    let Some(_at) = complete_at else {
+        return (CoverBy::None, None);
+    };
+    let Some(delta) = delta.filter(|d| d.is_finite() && *d > 0.0) else {
+        return (CoverBy::Walk, None);
+    };
+    let t_r = match (gain, sigma) {
+        (Some(g), Some(s))
+            if g.is_finite() && g != 0.0 && s.is_finite() && s > 0.0 && rate > 0.0 =>
+        {
+            Some((k * s / (g.abs() * delta)).powi(2) / rate)
+        }
+        _ => None,
+    };
+    (CoverBy::Hum, t_r)
+}
+
+/// The group's cover table: every cross relationship the group's fits score,
+/// with what covers it and for how long. One evaluation per listener — the
+/// same pure read the pages run — with the completion memory recording (the
+/// page's own bookkeeping, never a knob).
+pub fn cover_of(
+    stream: &Buffers,
+    group: &str,
+    wants: &Wants,
+    k: f64,
+    completions: &mut Completions,
+) -> Vec<CoverRow> {
+    let mut listeners: Vec<String> = stream
+        .keys()
+        .filter(|(g, _t)| g == group)
+        .filter(|(g, t)| {
+            stream
+                .get(&(g.clone(), t.clone()))
+                .is_some_and(|b| !b.is_empty())
+        })
+        .map(|(_, t)| t.clone())
+        .collect();
+    listeners.sort();
+    // (dial tender, dial param) → the murmur's inputs, gathered across listeners
+    let mut inputs: std::collections::HashMap<(String, String), Vec<MurmurInput>> =
+        std::collections::HashMap::new();
+    // (listener, rate, reading, the relationship's row)
+    let mut scored: Vec<(String, f64, String, RelationshipAlarm)> = Vec::new();
+    for l in &listeners {
+        let Some(ga) = alarm_group_with(stream, group, l, None, wants, k, completions) else {
+            continue;
+        };
+        let rate = ga.params.as_ref().map_or(0.0, |p| p.rate_eff);
+        for f in &ga.fits {
+            for r in &f.relationships {
+                if r.dial_tender == *l {
+                    continue; // the own dial is not an edge
+                }
+                if let (Some(gain), Some(sigma)) = (r.gain, r.sigma) {
+                    inputs
+                        .entry((r.dial_tender.clone(), r.dial_param.clone()))
+                        .or_default()
+                        .push(MurmurInput {
+                            listener: (*l).clone(),
+                            gain,
+                            sigma,
+                            rate,
+                        });
+                }
+                scored.push(((*l).clone(), rate, f.reading.clone(), r.clone()));
+            }
+        }
+    }
+    // the dial's published ripple, per (dial tender, dial param)
+    let deltas: std::collections::HashMap<(String, String), Option<f64>> = inputs
+        .iter()
+        .map(|(dial, inp)| (dial.clone(), murmur_of(inp, wants, k).delta))
+        .collect();
+    let mut rows: Vec<CoverRow> = scored
+        .into_iter()
+        .map(|(listener, rate, reading, r)| {
+            let delta = deltas
+                .get(&(r.dial_tender.clone(), r.dial_param.clone()))
+                .copied()
+                .flatten();
+            let (by, t_r) = cover_classify(r.complete_at, delta, r.gain, r.sigma, rate, k);
+            let key: CompletionKey = (
+                group.to_string(),
+                listener.clone(),
+                reading.clone(),
+                r.dial_tender.clone(),
+                r.dial_param.clone(),
+            );
+            CoverRow {
+                listener,
+                reading,
+                dial_tender: r.dial_tender,
+                dial_param: r.dial_param,
+                by,
+                complete_at: r.complete_at,
+                t_r,
+                walk_bar: completions.best_bar(&key),
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        (&a.listener, &a.reading, &a.dial_tender, &a.dial_param).cmp(&(
+            &b.listener,
+            &b.reading,
+            &b.dial_tender,
+            &b.dial_param,
+        ))
+    });
+    rows
+}
+
+/// The table's slow edges: T_r past `secs`, the never-edges included — a
+/// threshold to read by, never one to tune by.
+pub fn cover_slower_than(rows: Vec<CoverRow>, secs: f64) -> Vec<CoverRow> {
+    rows.into_iter()
+        .filter(|r| r.t_r.is_none_or(|t| t > secs))
+        .collect()
 }
 
 /// The log line — one per episode:
@@ -2159,6 +2528,8 @@ pub fn view_with_alarms(
                                 r["cusum"] = json!(ra.cusum);
                                 r["why"] = json!(ra.why);
                                 r["forming"] = json!(ra.forming);
+                                r["identifiable"] = json!(ra.identifiable);
+                                r["complete_at"] = json!(ra.complete_at);
                             }
                             None => {
                                 r["cusum"] = serde_json::Value::Null;
@@ -2197,6 +2568,8 @@ pub fn view_with_alarms(
                                 "cusum": ra.cusum,
                                 "why": ra.why,
                                 "forming": ra.forming,
+                                "identifiable": ra.identifiable,
+                                "complete_at": ra.complete_at,
                             }));
                         }
                     }
@@ -3397,8 +3770,11 @@ mod tests {
             let ga = alarm_group(&stream, "g", &tender(N - 1), None, &w, 1.0).unwrap();
             let r = rel_state(&ga, &tender(3));
             assert!(r.cusum.is_none(), "held at {held_at}: {:?}", r.cusum);
+            // held: by the completion rule when its reference cannot be identified
+            // from stillness ("incomplete"), else by the detection window's silence
+            let why = r.why.as_deref().unwrap();
             assert!(
-                r.why.as_deref().unwrap().contains("no excitation"),
+                why.contains("no excitation") || why.starts_with("incomplete"),
                 "held at {held_at}: {:?}",
                 r.why
             );
@@ -3415,22 +3791,36 @@ mod tests {
             // case: its scored rows are all fed — nothing is skipped for being at
             // rest — and it is silent
             let ga4 = alarm_group(&stream, "g", &tender(4), None, &w, 1.0).unwrap();
-            let sparse = cusum_of(&ga4, &tender(5));
-            assert!(
-                sparse.skipped <= 2,
-                "held at {held_at}: skipped {}",
-                sparse.skipped
-            );
-            assert!(
-                sparse.excitation > 0.0,
-                "held at {held_at}: the sparse dial's excitation {}",
-                sparse.excitation
-            );
-            assert!(
-                sparse.last.is_none(),
-                "held at {held_at}: {:?}",
-                sparse.last
-            );
+            // under the completion rule the sparse dial may instead be HELD — its
+            // gain not identifiable enough from sparse movement to be alarmable
+            let sparse_state = rel_state(&ga4, &tender(5));
+            if let Some(c) = &sparse_state.cusum {
+                let sparse = c;
+                assert!(
+                    sparse.skipped <= 2,
+                    "held at {held_at}: skipped {}",
+                    sparse.skipped
+                );
+                assert!(
+                    sparse.excitation > 0.0,
+                    "held at {held_at}: the sparse dial's excitation {}",
+                    sparse.excitation
+                );
+                assert!(
+                    sparse.last.is_none(),
+                    "held at {held_at}: {:?}",
+                    sparse.last
+                );
+            } else {
+                assert!(
+                    sparse_state
+                        .why
+                        .as_deref()
+                        .is_some_and(|w| w.starts_with("incomplete")),
+                    "held at {held_at}: the sparse dial held as not alarmable: {:?}",
+                    sparse_state.why
+                );
+            }
         }
     }
 
@@ -4048,9 +4438,14 @@ mod tests {
                         r.dial_tender,
                         r.why
                     );
+                    // live past forming: a CUSUM runs, or the completion rule holds
+                    // the relationship as not alarmable (a true-zero or a weak gain)
                     assert!(
-                        r.cusum.is_some(),
-                        "{listener} <- {} has no CUSUM: {:?}",
+                        r.cusum.is_some()
+                            || r.why
+                                .as_deref()
+                                .is_some_and(|w| w.starts_with("incomplete")),
+                        "{listener} <- {} has no CUSUM and is not held as incomplete: {:?}",
                         r.dial_tender,
                         r.why
                     );
@@ -4076,9 +4471,14 @@ mod tests {
                 if r.dial_tender == listener {
                     continue;
                 }
+                // past forming: a CUSUM runs, or the completion rule holds the
+                // relationship as not alarmable (a true-zero or a weak gain)
                 assert!(
-                    r.cusum.is_some(),
-                    "{listener} <- {} has no CUSUM: {:?}",
+                    r.cusum.is_some()
+                        || r.why
+                            .as_deref()
+                            .is_some_and(|w| w.starts_with("incomplete")),
+                    "{listener} <- {} has no CUSUM and is not held as incomplete: {:?}",
                     r.dial_tender,
                     r.why
                 );
@@ -4463,8 +4863,8 @@ mod tests {
                 ga.fits
                     .iter()
                     .flat_map(|f| &f.relationships)
-                    .any(|r| r.dial_tender == tender(0) && r.cusum.is_some()),
-                "{listener}: the dial's relationship is live"
+                    .any(|r| r.dial_tender == tender(0) && r.forming.is_none()),
+                "{listener}: the dial's relationship is past forming"
             );
             let gf = fit_group_at(stream, "g", &listener, w, k, Some(ref_end))
                 .unwrap_or_else(|| panic!("{listener}: the reference fit"));
@@ -4483,7 +4883,7 @@ mod tests {
                 .expect("the dial's relationship in the reference fit");
             let gain = r0.gain;
             assert!(gain != 0.0, "{listener}: gain {gain}");
-            let floor = k * sigma / (gain.abs() * (rate_eff * w.notice_within_secs).sqrt());
+            let floor = k * sigma / (gain.abs() * (rate_eff * w.hold_horizon_secs).sqrt());
             out.push((listener, gain, sigma, rate_eff, floor));
         }
         out
@@ -4524,16 +4924,22 @@ mod tests {
 
     #[test]
     fn the_murmur_is_refused_with_numbers_when_the_floor_exceeds_the_ceiling() {
-        let w = Wants::default();
+        // a SHORT horizon refuses where the buffer's own does not: H = 1 s makes
+        // n = rate·H ≈ 2.5, so k = 2 has k² above n — the floor rises by √(1200/1)
+        // and tops the ceiling. (A huge k would refuse too, but the completion
+        // rule then holds every relationship and the murmur has nothing live to
+        // refuse — nulls, not a refusal.) The near edges stay alarmable at k = 2.
+        let w = Wants {
+            hold_horizon_secs: 1.0,
+            ..Wants::default()
+        };
         let (full, _) = fly(2.0, 456.0, None);
         let stream = until(&full, 450.0);
-        // k large enough that k/√(rate·X) > 1 on the bench's rate — the alarm's
-        // own k in force, far from a 2σ move
-        let k = 10.0;
-        // the binding listener: the one whose floor is the max; its n = rate·X
+        let k = 2.0;
+        // the binding listener: the one whose floor is the max; its n = rate·H
         let mut best = (String::new(), f64::NEG_INFINITY, 0.0);
         for (listener, _, _, rate_eff, floor_r) in murmur_oracle(&stream, &w, k) {
-            let n = rate_eff * w.notice_within_secs;
+            let n = rate_eff * w.hold_horizon_secs;
             if floor_r > best.1 {
                 best = (listener, floor_r, n);
             }
@@ -4558,7 +4964,8 @@ mod tests {
         );
         assert!(refusal.contains(&format!("n = {:.1}", best.2)), "{refusal}");
         // both causes named: the rate's (k² against n) and the listeners' spread
-        assert!(refusal.contains("k² = 100.0"), "{refusal}");
+        assert!(refusal.contains("k² = 4.0"), "{refusal}");
+        assert!(refusal.contains("H = 1 s"), "{refusal}");
         eprintln!("{refusal}");
     }
 
@@ -4736,5 +5143,354 @@ mod tests {
         assert_eq!(read.idle_pause_secs, Some(2.0), "paced by its group");
         assert_eq!(read.murmur, Murmur::none(), "nobody hears the dial");
         assert!(read.crossings.is_empty());
+    }
+
+    // ─── The horizon edit (ruled 12-21): the floor counts the fit's horizon ───
+
+    #[test]
+    fn the_floor_counts_the_hold_horizon_not_the_notice_deadline() {
+        // The hum's job is holding the gain over the horizon the fit actually
+        // keeps — H, the buffer's age bound — not identifying it within the
+        // alarm's notice deadline X. The floor's n is rate·H. The oracle here
+        // is the formula itself; the ratio law floor(H)/floor(X) = √(X/H) is
+        // the statement that nothing else moved; and whatever X admitted, H
+        // admits too — the floor only falls.
+        let (full, _) = fly(2.0, 456.0, None);
+        let stream = until(&full, 450.0);
+        let w_x = Wants {
+            hold_horizon_secs: Wants::default().notice_within_secs,
+            ..Wants::default()
+        };
+        let w_h = Wants::default();
+        assert_eq!(
+            w_h.hold_horizon_secs,
+            stream_fit::STREAM_MAX_AGE_SECS,
+            "the default is the buffer's age bound, named — the two move together"
+        );
+        let k = 1.0;
+        let read_x = alarms_for_dial_read(&stream, "g", &tender(0), "param_0", &w_x, k);
+        let read_h = alarms_for_dial_read(&stream, "g", &tender(0), "param_0", &w_h, k);
+        let floor_x = read_x.murmur.floor.expect("the X floor is on the row");
+        let floor_h = read_h.murmur.floor.expect("the H floor is on the row");
+        let ceiling = read_h.murmur.ceiling.expect("the ceiling is on the row");
+        let ratio = (w_h.hold_horizon_secs / w_x.hold_horizon_secs).sqrt();
+        assert!(
+            (floor_x / floor_h - ratio).abs() < 1e-9 * ratio,
+            "the ratio law: {floor_x}/{floor_h} against √(H/X) = {ratio}"
+        );
+        let mut oracle = f64::NEG_INFINITY;
+        for (_l, gain, sigma, rate_eff, _) in murmur_oracle(&stream, &w_h, k) {
+            let floor_r = k * sigma / (gain.abs() * (rate_eff * w_h.hold_horizon_secs).sqrt());
+            oracle = oracle.max(floor_r);
+        }
+        assert!(
+            (floor_h - oracle).abs() < 1e-9,
+            "the oracle: {floor_h} against {oracle}"
+        );
+        if read_x.murmur.refusal.is_none() {
+            assert!(
+                read_h.murmur.refusal.is_none(),
+                "H admits whatever X admitted"
+            );
+        }
+        eprintln!(
+            "X: floor {floor_x:.4} {}; H: floor {floor_h:.4} {}; ceiling {ceiling:.4}",
+            read_x.murmur.refusal.as_deref().unwrap_or("admitted"),
+            read_h.murmur.refusal.as_deref().unwrap_or("admitted")
+        );
+    }
+
+    // ─── The completion rule (ruled 12-21): a state, never a clock ───
+
+    /// A world where nobody hears the dial: every listener's gain from it sits
+    /// within k bars of zero — the reference is not identifiable, by the fit's
+    /// own word.
+    fn unheard_world() -> World {
+        let mut world = World::mesh();
+        for row in world.strength.iter_mut().skip(1) {
+            row[0] = 1e-5;
+        }
+        world
+    }
+
+    #[test]
+    fn an_unidentifiable_relationship_holds_its_cusum_and_says_why() {
+        let (full, _) = fly_world(&unheard_world(), 2.0, 456.0, None, Some(420.0), None);
+        let stream = until(&full, 450.0);
+        let w = Wants::default();
+        let read = alarms_for_dial_read(&stream, "g", &tender(0), "param_0", &w, 1.0);
+        assert!(
+            read.crossings.is_empty(),
+            "a flip on a dial nobody hears is not alarmed on a guess"
+        );
+        for l in 1..N {
+            let ga = alarm_group(&stream, "g", &tender(l), None, &w, 1.0).expect("rows");
+            let rels: Vec<_> = ga
+                .fits
+                .iter()
+                .flat_map(|f| f.relationships.iter())
+                .filter(|r| r.dial_tender == tender(0))
+                .collect();
+            assert!(!rels.is_empty(), "{l}: the dial is a column");
+            for r in rels {
+                assert!(r.cusum.is_none(), "{l}: {:?} — held, not counted", r.cusum);
+                assert!(!r.identifiable, "{l}: the fit says so");
+                let why = r.why.as_deref().unwrap_or("");
+                assert!(why.starts_with("incomplete"), "{l}: {why}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_identifiable_relationship_still_counts_and_completes() {
+        // the mesh's own relationships — gains far from zero in bars — are
+        // identifiable, carry their CUSUM as before, and the flip still alarms
+        // on the right relationship (the standing test, read through the gate)
+        let (full, _) = fly_flipped(2.0, 456.0, 420.0);
+        let stream = until(&full, 450.0);
+        let w = Wants::default();
+        let mut completions = Completions::default();
+        let read = alarms_for_dial_read_with(
+            &stream,
+            "g",
+            &tender(0),
+            "param_0",
+            &w,
+            1.0,
+            &mut completions,
+        );
+        assert!(
+            !read.crossings.is_empty(),
+            "the flip alarms where the reference is identifiable"
+        );
+        let ga = alarm_group_with(&stream, "g", &tender(1), None, &w, 1.0, &mut completions)
+            .expect("rows");
+        let rels: Vec<_> = ga
+            .fits
+            .iter()
+            .flat_map(|f| f.relationships.iter())
+            .filter(|r| r.dial_tender == tender(0) && r.cusum.is_some())
+            .collect();
+        assert!(!rels.is_empty(), "the relationship counts");
+        for r in rels {
+            assert!(r.identifiable, "{:?}", r.why);
+            assert!(r.complete_at.is_some(), "the first instant is published");
+        }
+    }
+
+    #[test]
+    fn completion_remembers_its_first_instant_and_restamps_after_leaving() {
+        let (full, _) = fly(2.0, 470.0, None);
+        let w = Wants::default();
+        let mut completions = Completions::default();
+        let first = until(&full, 450.0);
+        let at_first = alarm_group_with(&first, "g", &tender(1), None, &w, 1.0, &mut completions)
+            .expect("rows")
+            .fits
+            .iter()
+            .flat_map(|f| f.relationships.iter())
+            .find(|r| r.dial_tender == tender(0))
+            .and_then(|r| r.complete_at)
+            .expect("the mesh's relationship completes");
+        let later = until(&full, 460.0);
+        let at_later = alarm_group_with(&later, "g", &tender(1), None, &w, 1.0, &mut completions)
+            .expect("rows")
+            .fits
+            .iter()
+            .flat_map(|f| f.relationships.iter())
+            .find(|r| r.dial_tender == tender(0))
+            .and_then(|r| r.complete_at)
+            .expect("still complete");
+        assert_eq!(
+            at_first, at_later,
+            "the first instant is remembered, not re-stamped"
+        );
+        // leaving: on a stream where the same relationship is not identifiable,
+        // the memory is spent; the next completion carries a new instant
+        let (deaf, _) = fly_world(&unheard_world(), 2.0, 470.0, None, None, None);
+        let deaf = until(&deaf, 460.0);
+        let ga_deaf = alarm_group_with(&deaf, "g", &tender(1), None, &w, 1.0, &mut completions)
+            .expect("rows");
+        let held = ga_deaf
+            .fits
+            .iter()
+            .flat_map(|f| f.relationships.iter())
+            .find(|r| r.dial_tender == tender(0))
+            .expect("the column");
+        assert!(!held.identifiable, "{:?}", held.why);
+        assert!(held.complete_at.is_none(), "never complete: no instant");
+        let again = until(&full, 465.0);
+        let at_again = alarm_group_with(&again, "g", &tender(1), None, &w, 1.0, &mut completions)
+            .expect("rows")
+            .fits
+            .iter()
+            .flat_map(|f| f.relationships.iter())
+            .find(|r| r.dial_tender == tender(0))
+            .and_then(|r| r.complete_at)
+            .expect("complete again");
+        assert!(
+            at_again > at_first,
+            "re-stamped: {at_again} after {at_first}"
+        );
+    }
+
+    // ─── The cover view (the design's §1a): what covers which edge, for how long ───
+
+    #[test]
+    fn the_cover_row_publishes_by_complete_at_tr_and_walk_bar() {
+        // The complete edge on the admissible mesh: by hum, the instant, the
+        // hum's hold time, the best bars. The never edge: by none, nulls —
+        // never is a declared outcome on the table too.
+        let (full, _) = fly(2.0, 456.0, None);
+        let stream = until(&full, 450.0);
+        let w = Wants::default();
+        let mut completions = Completions::default();
+        let rows = cover_of(&stream, "g", &w, 1.0, &mut completions);
+        assert!(!rows.is_empty(), "the mesh's edges are on the table");
+        let strong = rows
+            .iter()
+            .find(|r| r.listener == tender(1) && r.dial_tender == tender(0))
+            .expect("the edge tender-0 → tender-1 is on the table");
+        assert_eq!(strong.by, CoverBy::Hum, "the murmur admissible on the dial");
+        assert!(strong.complete_at.is_some(), "the instant is published");
+        let tr = strong.t_r.expect("the hum's hold time is on the row");
+        assert!(tr > 0.0 && tr.is_finite(), "t_r = {tr}");
+        assert!(
+            strong.walk_bar.is_some(),
+            "the best bars-from-zero are on the row"
+        );
+
+        let (deaf, _) = fly_world(&unheard_world(), 2.0, 456.0, None, None, None);
+        let deaf = until(&deaf, 450.0);
+        let mut completions = Completions::default();
+        let rows = cover_of(&deaf, "g", &w, 1.0, &mut completions);
+        let never = rows
+            .iter()
+            .find(|r| r.listener == tender(1) && r.dial_tender == tender(0))
+            .expect("the unheard edge is on the table");
+        assert_eq!(never.by, CoverBy::None, "never is a declared outcome");
+        assert!(never.complete_at.is_none(), "null, not a clock");
+        assert!(never.t_r.is_none(), "no hum's hold time on a never edge");
+        assert!(
+            rows.iter().any(|r| r.by == CoverBy::Hum),
+            "the edges the world still hears cover by hum"
+        );
+    }
+
+    #[test]
+    fn the_cover_filter_keeps_the_slow_and_the_never_edges() {
+        let (deaf, _) = fly_world(&unheard_world(), 2.0, 456.0, None, None, None);
+        let stream = until(&deaf, 450.0);
+        let w = Wants::default();
+        let mut completions = Completions::default();
+        let rows = cover_of(&stream, "g", &w, 1.0, &mut completions);
+        assert!(
+            rows.iter().any(|r| r.t_r.is_none()),
+            "the world holds a never edge"
+        );
+        let slow = cover_slower_than(rows, 1.0e9);
+        assert!(!slow.is_empty(), "the never edges survive any threshold");
+        assert!(
+            slow.iter().all(|r| r.t_r.is_none()),
+            "nothing identifies in 1e9 s — the fast edges are gone"
+        );
+    }
+
+    #[test]
+    fn the_cover_classification_reads_the_refusal_and_the_formula() {
+        // by is the fit's own word on what completed the edge: the hum when the
+        // dial's murmur is admissible, the walk when a completed edge stands on
+        // a refused dial (something bigger than a safe ripple moved it), none
+        // when it never completed. t_r is the hum's hold time, its formula
+        // pinned against the oracle.
+        let k = 1.0;
+        // never
+        assert_eq!(
+            cover_classify(None, Some(0.5), Some(2.0), Some(1.0), 1.4, k),
+            (CoverBy::None, None),
+            "never is none, and carries no hold time"
+        );
+        // refused dial, edge complete: the walk's doing, t_r never
+        assert_eq!(
+            cover_classify(Some(100.0), None, Some(2.0), Some(1.0), 1.4, k),
+            (CoverBy::Walk, None),
+            "a completion on a refused dial is the walk's"
+        );
+        // admissible: hum, and the formula
+        let (delta, gain, sigma, rate) = (0.25, 2.0, 1.0, 1.4);
+        let (by, tr) = cover_classify(Some(100.0), Some(delta), Some(gain), Some(sigma), rate, k);
+        assert_eq!(by, CoverBy::Hum);
+        let oracle = (k * sigma / (gain.abs() * delta)).powi(2) / rate;
+        let tr = tr.expect("the hum's hold time");
+        assert!(
+            (tr - oracle).abs() < 1e-12,
+            "t_r {tr} against the oracle {oracle}"
+        );
+        // a row without a readable gain: hum stands, the hold time does not
+        assert_eq!(
+            cover_classify(Some(100.0), Some(0.5), None, Some(1.0), 1.4, k),
+            (CoverBy::Hum, None),
+        );
+    }
+
+    #[test]
+    fn a_sibling_params_incompletion_does_not_spend_the_first_instant() {
+        // The completion memory is per (group, listener, reading, dial, PARAM):
+        // a tender with two moving params completes them independently — one
+        // param's held state must never spend the other's remembered instant.
+        let mut completions = Completions::default();
+        let (g, l, r, d) = (
+            "g".to_string(),
+            "l".to_string(),
+            "r".to_string(),
+            "d".to_string(),
+        );
+        let p1 = (g.clone(), l.clone(), r.clone(), d.clone(), "p1".to_string());
+        let p2 = (g, l, r, d, "p2".to_string());
+        let at = completions
+            .observe(p1.clone(), true, Some(100.0))
+            .expect("stamped");
+        completions.observe(p2, false, None);
+        assert_eq!(
+            completions.at(&p1),
+            Some(at),
+            "the instant survives the sibling param's held read"
+        );
+        assert_eq!(completions.observe(p1.clone(), false, None), None);
+        assert_eq!(completions.at(&p1), None, "spent by its own held read");
+    }
+
+    #[test]
+    fn the_fit_view_publishes_identifiable_and_complete_at() {
+        // The fit door's rows carry the completion rule's word and the
+        // never-state's null — a client reads the rule without re-running
+        // the fit.
+        let w = Wants::default();
+        let (full, _) = fly(2.0, 456.0, None);
+        let stream = until(&full, 450.0);
+        let (v, ga) = view_with_alarms(&stream, "g", &tender(1), None, &w, 1.0);
+        assert!(ga.is_some(), "rows");
+        let row = v["fits"]
+            .as_array()
+            .expect("fits")
+            .iter()
+            .flat_map(|f| f["relationships"].as_array().unwrap().iter())
+            .find(|r| r["dial_tender"].as_str() == Some(tender(0).as_str()))
+            .expect("the edge's row");
+        assert_eq!(row["identifiable"], serde_json::json!(true), "{}", row);
+        assert!(row["complete_at"].is_number(), "{}", row);
+
+        let (deaf, _) = fly_world(&unheard_world(), 2.0, 456.0, None, None, None);
+        let deaf = until(&deaf, 450.0);
+        let (v, _) = view_with_alarms(&deaf, "g", &tender(1), None, &w, 1.0);
+        let row = v["fits"]
+            .as_array()
+            .expect("fits")
+            .iter()
+            .flat_map(|f| f["relationships"].as_array().unwrap().iter())
+            .find(|r| r["dial_tender"].as_str() == Some(tender(0).as_str()))
+            .expect("the edge's row");
+        assert_eq!(row["identifiable"], serde_json::json!(false), "{}", row);
+        assert!(row["complete_at"].is_null(), "{}", row);
     }
 }

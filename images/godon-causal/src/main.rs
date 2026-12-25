@@ -41,6 +41,10 @@ use trial_reader::{mad, TrialReader};
 
 struct AppState {
     reader: TrialReader,
+    /// The completion memory (ruled 12-21): per relationship, the instant its
+    /// reference first became identifiable — remembered while it stays so, spent
+    /// when it does not. Owned here; the evaluation itself stays pure.
+    completions: std::sync::Mutex<live_fit::Completions>,
     connectomes: RwLock<HashMap<String, CausalGraph>>,
     build_status: RwLock<BuildStatus>,
     curves: RwLock<probe_curves::CurveRegistry>,
@@ -302,6 +306,7 @@ impl AppState {
             ambiences: ambiences::AmbienceRegistry::new(),
             anchors: RwLock::new(HashMap::new()),
             stream: RwLock::new(live_fit::Buffers::new()),
+            completions: std::sync::Mutex::new(live_fit::Completions::default()),
             alarms: RwLock::new(live_fit::AlarmLatch::new()),
             wander: RwLock::new(HashMap::new()),
             tables_ensured: std::sync::atomic::AtomicBool::new(false),
@@ -499,6 +504,9 @@ struct FitViewParams {
     /// carry them — a query value is a what-if, reported as the parameters it gives.
     notice_within_secs: Option<f64>,
     false_alarms_per_hour: Option<f64>,
+    /// H, the horizon over which the fit KEEPS a gain — the murmur's floor counts
+    /// rate·H (ruled 12-21); the buffer's age bound when absent.
+    hold_horizon_secs: Option<f64>,
     /// The move that matters, in σ units; [`live_fit::K_DEFAULT`] when absent.
     k: Option<f64>,
 }
@@ -521,12 +529,19 @@ async fn get_fit(
     if let Some(y) = params.false_alarms_per_hour {
         wants.false_alarms_per_hour = y;
     }
+    if let Some(h) = params.hold_horizon_secs {
+        wants.hold_horizon_secs = h;
+    }
     let k = params.k.unwrap_or(live_fit::K_DEFAULT);
-    if wants.notice_within_secs <= 0.0 || wants.false_alarms_per_hour <= 0.0 || k <= 0.0 {
+    if wants.notice_within_secs <= 0.0
+        || wants.false_alarms_per_hour <= 0.0
+        || wants.hold_horizon_secs <= 0.0
+        || k <= 0.0
+    {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": "notice_within_secs, false_alarms_per_hour and k must be positive"
+                "error": "notice_within_secs, false_alarms_per_hour, hold_horizon_secs and k must be positive"
             })),
         ));
     }
@@ -558,6 +573,45 @@ async fn get_fit(
         .active_for_listener(&group, &tender_id, now, hold);
     v["alarms"] = serde_json::json!(active);
     Ok(Json(v))
+}
+
+#[derive(serde::Deserialize)]
+struct CoverParams {
+    /// The threshold to read by: the edges whose hum's hold time runs past
+    /// this many seconds, the never-edges included. Absent → the full table.
+    slower_than: Option<f64>,
+    /// The move that matters, in σ units; [`live_fit::K_DEFAULT`] when absent.
+    k: Option<f64>,
+}
+
+/// The cover view (the design's §1a): per relationship, what covers it and for
+/// how long — `by` (hum | walk | none), the completion instant, the hum's hold
+/// time T_r, the edge's best bars-from-zero. A read door: the same pure read
+/// the pages run, with the completion memory recording as the pages' reads do;
+/// no knob writes anything here.
+async fn cover_view(
+    State(state): State<Arc<AppState>>,
+    Path(group): Path<String>,
+    Query(params): Query<CoverParams>,
+) -> Json<serde_json::Value> {
+    let wants = live_fit::Wants::default();
+    let k = params.k.unwrap_or(live_fit::K_DEFAULT);
+    let edges = {
+        let stream = state.stream.read().await;
+        let mut completions = state.completions.lock().expect("the completion memory");
+        live_fit::cover_of(&stream, &group, &wants, k, &mut completions)
+    };
+    let edges = if let Some(secs) = params.slower_than {
+        live_fit::cover_slower_than(edges, secs)
+    } else {
+        edges
+    };
+    Json(serde_json::json!({
+        "group": group,
+        "slower_than": params.slower_than,
+        "k": k,
+        "edges": edges,
+    }))
 }
 
 /// The engine's wall clock, seconds since the epoch — what the latch's hold counts.
@@ -4470,13 +4524,15 @@ async fn walk_view(
     let hold = live_fit::hold_secs(&wants);
     let found = {
         let stream = state.stream.read().await;
-        live_fit::alarms_for_dial_read(
+        let mut completions = state.completions.lock().expect("the completion memory");
+        live_fit::alarms_for_dial_read_with(
             &stream,
             &group,
             &sender_id,
             &params.param,
             &wants,
             live_fit::K_DEFAULT,
+            &mut completions,
         )
     };
     let now = wall_now();
@@ -4781,6 +4837,7 @@ async fn main() {
         .route("/stream", post(post_stream))
         .route("/stream/{tender}", get(get_stream))
         .route("/fit/{tender}", get(get_fit))
+        .route("/cover/{group}", get(cover_view))
         .route("/positions", get(positions_view_handler))
         .route("/walk-view/{sender_id}", get(walk_view))
         .route("/ambience-duty/{tender_id}", get(ambience_duty))
@@ -5871,6 +5928,7 @@ mod alarm_tests {
             group: Some(group.to_string()),
             reading: None,
             notice_within_secs: None,
+            hold_horizon_secs: None,
             false_alarms_per_hour: None,
             k: None,
         })
@@ -5953,6 +6011,7 @@ mod alarm_tests {
             Path(tender(N - 1)),
             Query(FitViewParams {
                 notice_within_secs: Some(5.0),
+                hold_horizon_secs: None,
                 ..fit_query("g").0
             }),
         )
