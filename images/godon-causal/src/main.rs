@@ -575,6 +575,45 @@ async fn get_fit(
     Ok(Json(v))
 }
 
+#[derive(serde::Deserialize)]
+struct CoverParams {
+    /// The threshold to read by: the edges whose hum's hold time runs past
+    /// this many seconds, the never-edges included. Absent → the full table.
+    slower_than: Option<f64>,
+    /// The move that matters, in σ units; [`live_fit::K_DEFAULT`] when absent.
+    k: Option<f64>,
+}
+
+/// The cover view (the design's §1a): per relationship, what covers it and for
+/// how long — `by` (hum | walk | none), the completion instant, the hum's hold
+/// time T_r, the edge's best bars-from-zero. A read door: the same pure read
+/// the pages run, with the completion memory recording as the pages' reads do;
+/// no knob writes anything here.
+async fn cover_view(
+    State(state): State<Arc<AppState>>,
+    Path(group): Path<String>,
+    Query(params): Query<CoverParams>,
+) -> Json<serde_json::Value> {
+    let wants = live_fit::Wants::default();
+    let k = params.k.unwrap_or(live_fit::K_DEFAULT);
+    let edges = {
+        let stream = state.stream.read().await;
+        let mut completions = state.completions.lock().expect("the completion memory");
+        live_fit::cover_of(&stream, &group, &wants, k, &mut completions)
+    };
+    let edges = if let Some(secs) = params.slower_than {
+        live_fit::cover_slower_than(edges, secs)
+    } else {
+        edges
+    };
+    Json(serde_json::json!({
+        "group": group,
+        "slower_than": params.slower_than,
+        "k": k,
+        "edges": edges,
+    }))
+}
+
 /// The engine's wall clock, seconds since the epoch — what the latch's hold counts.
 fn wall_now() -> f64 {
     std::time::SystemTime::now()
@@ -4798,6 +4837,7 @@ async fn main() {
         .route("/stream", post(post_stream))
         .route("/stream/{tender}", get(get_stream))
         .route("/fit/{tender}", get(get_fit))
+        .route("/cover/{group}", get(cover_view))
         .route("/positions", get(positions_view_handler))
         .route("/walk-view/{sender_id}", get(walk_view))
         .route("/ambience-duty/{tender_id}", get(ambience_duty))
