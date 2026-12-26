@@ -38,13 +38,15 @@ tags:
   - name: systemtenders
     description: Operations for managing optimizer systemtenders
   - name: wishes
-    description: Operations for declaring and tending wishes (declared outcomes held on the connectome)
+    description: Operations for declaring and tending wishes (declared outcomes held on the wirkwit)
   - name: credentials
     description: Operations for managing credential catalog
   - name: targets
     description: Operations for managing target system catalog
+  - name: wirkwit
+    description: Reading and asking the wirkwit - the measured map (every node, edge and curve the system has measured; partial by design, always aging)
   - name: connectomes
-    description: Operations for reading and asking connectomes
+    description: Alias routes of the wirkwit family under the map's former name - kept for existing clients
 
 paths:
   /systemtenders:
@@ -1125,14 +1127,248 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
+  /wirkwit:
+    get:
+      tags: [wirkwit]
+      summary: Get the live wirkwit - the measured map as it stands
+      description: Every node and characterized edge the system currently believes in, with fitted response, confidence, and noise floor. Partial by design - curves exist only where probed - and always aging: check freshness before trusting. Replaces /connectome (kept as an alias).
+      responses:
+        '200':
+          description: The live map
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [built_at, nodes, edges, curves]
+                properties:
+                  built_at:
+                    type: string
+                    description: When the map was last built
+                  nodes:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                        label:
+                          type: string
+                        objectives:
+                          type: array
+                          items:
+                            type: string
+                  edges:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        sender_id:
+                          type: string
+                        receiver_id:
+                          type: string
+                        channel:
+                          description: The receiver's channel the push lands on
+                        detected:
+                          type: boolean
+                        confidence:
+                          type: number
+                        noise_floor:
+                          type: number
+                        characterized_at:
+                          type: string
+                  curves:
+                    type: array
+                    description: The measured curves, as under /wirkwit/curves
+                    items:
+                      type: object
+              example:
+                built_at: "2026-12-26T14:00:00Z"
+                nodes:
+                  - {id: n1, label: A}
+                  - {id: n2, label: B}
+                edges:
+                  - {sender_id: n1, receiver_id: n2, channel: 0, detected: true, confidence: 0.95, noise_floor: 0.01, characterized_at: "2026-12-26T13:50:00Z"}
+                curves: []
+  /wirkwit/curves:
+    get:
+      tags: [wirkwit]
+      summary: Get the measured response curves
+      description: Per edge, the probe levels with measured shifts and honest error bars - a point is [level, shift, bar]. Curves exist only where the system has actually probed. Replaces /connectome/curves (kept as an alias).
+      responses:
+        '200':
+          description: Measured curves
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [curves]
+                properties:
+                  curves:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        sender_id:
+                          type: string
+                        receiver_id:
+                          type: string
+                        param:
+                          type: string
+                        channel:
+                          type: string
+                        state:
+                          type: object
+                          properties:
+                            points:
+                              type: array
+                              description: (level, response, bar) triples
+                              items:
+                                type: array
+                                minItems: 3
+                                maxItems: 3
+                                items:
+                                  type: number
+                            num_points:
+                              type: integer
+                            converged:
+                              type: boolean
+                  k_retire:
+                    type: number
+              example:
+                curves:
+                  - sender_id: n1
+                    receiver_id: n2
+                    param: param_1
+                    channel: objective_0
+                    state:
+                      num_points: 2
+                      converged: false
+                      points: [[0, 0.1, 0.01], [20, 0.3, 0.01]]
+                k_retire: 2.0
+  /wirkwit/artifact:
+    get:
+      tags: [wirkwit]
+      summary: Get the wirkwit artifact - the citable object
+      description: The map as persisted at last build - complete at build time, the citable object. The formal name for the certified export; the living partial map lives under /wirkwit. Replaces /connectome/artifact (kept as an alias).
+      responses:
+        '200':
+          description: The persisted artifact
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [built_at, edges, curves]
+                properties:
+                  built_at:
+                    type: string
+                  edges:
+                    type: array
+                    items:
+                      type: object
+                  curves:
+                    type: array
+                    items:
+                      type: object
+              example:
+                built_at: "2026-12-26T14:00:00Z"
+                edges:
+                  - {sender_id: n1, receiver_id: n2, channel: 0, detected: true, confidence: 0.95}
+                curves: []
+  /wirkwit/predict:
+    post:
+      tags: [wirkwit]
+      summary: Predict a one-hop shift
+      description: Ask the map - reads never touch the system. Linearized from the measured curves; an ask outside the measured range is refused rather than extrapolated (refusal is causal-side). Replaces /connectome/predict (kept as an alias).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sender_id, impulse_scale]
+              properties:
+                sender_id:
+                  type: string
+                impulse_scale:
+                  type: number
+      responses:
+        '200':
+          description: Prediction - one per measured path from the sender
+          content:
+            application/json:
+              schema:
+                type: object
+  /wirkwit/predict/multihop:
+    post:
+      tags: [wirkwit]
+      summary: Predict a composed cascade shift
+      description: The same ask walked along whole measured chains - the measured pieces composed to the far end (P3 composition, linearized); reads never touch the system. Replaces /connectome/predict/multihop (kept as an alias).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sender_id, impulse_scale]
+              properties:
+                sender_id:
+                  type: string
+                impulse_scale:
+                  type: number
+      responses:
+        '200':
+          description: Cascade prediction
+          content:
+            application/json:
+              schema:
+                type: object
+  /wirkwit/impact/{systemtender_id}:
+    get:
+      tags: [wirkwit]
+      summary: Impact of one systemtender
+      description: What its probing has moved across the map. Replaces /connectome/impact (kept as an alias).
+      parameters:
+        - name: systemtender_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Measured impact
+          content:
+            application/json:
+              schema:
+                type: object
+  /wirkwit/causes/{systemtender_id}:
+    get:
+      tags: [wirkwit]
+      summary: Causes feeding one systemtender
+      description: The measured upstream causes of its patch of the map. Replaces /connectome/causes (kept as an alias).
+      parameters:
+        - name: systemtender_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Upstream causes
+          content:
+            application/json:
+              schema:
+                type: object
   /connectome:
     get:
       tags: [connectomes]
-      summary: Get the live connectome
-      description: Every node and characterized edge the system currently believes in, with fitted response, confidence, and noise floor. Partial by design - curves exist only where probed.
+      deprecated: true
+      summary: Alias of /wirkwit - the live map under its former name
+      description: Kept for existing clients - answers exactly what `/wirkwit` answers. New clients read `/wirkwit`.
       responses:
         '200':
-          description: The live connectome
+          description: The live map (alias)
           content:
             application/json:
               schema:
@@ -1152,8 +1388,9 @@ paths:
   /connectome/curves:
     get:
       tags: [connectomes]
-      summary: Get the measured response curves
-      description: Per edge, probe levels with measured shifts and honest error bars.
+      deprecated: true
+      summary: Alias of /wirkwit/curves - the measured curves under the former name
+      description: Kept for existing clients - answers exactly what `/wirkwit/curves` answers. New clients read `/wirkwit/curves`.
       responses:
         '200':
           description: Measured curves
@@ -1164,11 +1401,12 @@ paths:
   /connectome/artifact:
     get:
       tags: [connectomes]
-      summary: Get the connectome artifact
-      description: The full connectome as persisted at last build - complete at build time, the citable object. The formal name for the certified export; the living partial connectome lives under /connectome.
+      deprecated: true
+      summary: Alias of /wirkwit/artifact - the citable object under the former name
+      description: Kept for existing clients - answers exactly what `/wirkwit/artifact` answers. New clients read `/wirkwit/artifact`.
       responses:
         '200':
-          description: The persisted connectome artifact
+          description: The persisted artifact (alias)
           content:
             application/json:
               schema:
@@ -1176,8 +1414,9 @@ paths:
   /connectome/predict:
     post:
       tags: [connectomes]
-      summary: Predict a one-hop shift
-      description: Ask the connectome - reads never touch the system. Linearized; refusal is causal-side for out-of-range asks.
+      deprecated: true
+      summary: Alias of /wirkwit/predict - one-hop prediction under the former name
+      description: Kept for existing clients - answers exactly what `/wirkwit/predict` answers. New clients read `/wirkwit/predict`.
       requestBody:
         required: true
         content:
@@ -1200,8 +1439,9 @@ paths:
   /connectome/predict/multihop:
     post:
       tags: [connectomes]
-      summary: Predict a composed cascade shift
-      description: P3 composition along a measured path; reads never touch the system.
+      deprecated: true
+      summary: Alias of /wirkwit/predict/multihop - cascade prediction under the former name
+      description: Kept for existing clients - answers exactly what `/wirkwit/predict/multihop` answers. New clients read `/wirkwit/predict/multihop`.
       requestBody:
         required: true
         content:
@@ -1224,8 +1464,9 @@ paths:
   /connectome/impact/{systemtender_id}:
     get:
       tags: [connectomes]
-      summary: Impact of one systemtender
-      description: What its probing has moved across the connectome.
+      deprecated: true
+      summary: Alias of /wirkwit/impact - impact under the former name
+      description: Kept for existing clients - answers exactly what `/wirkwit/impact/{systemtender_id}` answers. New clients read `/wirkwit/impact/{systemtender_id}`.
       parameters:
         - name: systemtender_id
           in: path
@@ -1243,8 +1484,9 @@ paths:
   /connectome/causes/{systemtender_id}:
     get:
       tags: [connectomes]
-      summary: Causes feeding one systemtender
-      description: The measured upstream causes of its patch of the connectome.
+      deprecated: true
+      summary: Alias of /wirkwit/causes - causes under the former name
+      description: Kept for existing clients - answers exactly what `/wirkwit/causes/{systemtender_id}` answers. New clients read `/wirkwit/causes/{systemtender_id}`.
       parameters:
         - name: systemtender_id
           in: path
