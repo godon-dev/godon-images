@@ -101,6 +101,7 @@ type CompletionKey = (String, String, String, String, String);
 pub struct Completions {
     first: std::collections::HashMap<CompletionKey, f64>,
     best: std::collections::HashMap<CompletionKey, f64>,
+    released: std::collections::HashSet<CompletionKey>,
 }
 
 impl Completions {
@@ -140,6 +141,20 @@ impl Completions {
     /// The edge's best bars-from-zero ever read, `None` before any scored read.
     pub fn best_bar(&self, key: &CompletionKey) -> Option<f64> {
         self.best.get(key).copied()
+    }
+
+    /// A truth alarm on a completed edge (ruled 12-26): the reference
+    /// proved alarmable — the CUSUM crossed on a relationship the completion
+    /// rule calls identifiable. A completion standing under a release is not
+    /// spent by the mixing, and the gate's hold does not bind the edge again;
+    /// edges never completed hold exactly as before.
+    pub fn release(&mut self, key: CompletionKey) {
+        self.released.insert(key);
+    }
+
+    /// Whether the edge's completion stands under a release.
+    pub fn is_released(&self, key: &CompletionKey) -> bool {
+        self.released.contains(key)
     }
 }
 
@@ -5458,6 +5473,188 @@ mod tests {
         );
         assert_eq!(completions.observe(p1.clone(), false, None), None);
         assert_eq!(completions.at(&p1), None, "spent by its own held read");
+    }
+
+    #[test]
+    fn a_truth_alarm_on_a_completed_edge_releases_the_hold() {
+        // Room A's shape, in two movements. The flip on a completed edge is a
+        // truth alarm: its detection lands inside X and mints the release.
+        // Then the same completion faces a held read — the reference the fit
+        // cannot see a flip through (the deaf edge, the 12-21 hold's own
+        // shape). Today that read spends the memory and the completion is
+        // lost; under the release it stands: the FIRST instant, never
+        // re-stamped, and the gate does not bind the edge again.
+        let w = Wants::default();
+        let (full, _) = fly_world_noise(
+            &World::mesh(),
+            2.0,
+            460.0,
+            None,
+            Some(420.0),
+            None,
+            Some((420.0, 3.0)),
+            N - 1,
+        );
+        let mut completions = Completions::default();
+        let mut edge = |c: &mut Completions, stream: &Buffers, t_end: f64| -> (Option<f64>, Option<f64>) {
+            let ga = alarm_group_with(&until(stream, t_end), "g", &tender(N - 1), None, &w, 1.0, c)
+                .expect("rows");
+            let r = ga
+                .fits
+                .iter()
+                .flat_map(|f| f.relationships.iter())
+                .find(|r| r.dial_tender == tender(0) && r.dial_param == "param_0")
+                .expect("the flipped edge is a column");
+            let at = r.cusum.as_ref().and_then(|c| c.last.as_ref()).map(|a| a.at);
+            (r.complete_at, at)
+        };
+        // before the flip: the edge completes
+        let (done, _) = edge(&mut completions, &full, 410.0);
+        let first = done.expect("the flipped edge completes before the flip");
+        assert!(first < 420.0, "completed pre-flip: {first}");
+        // the flip: the truth alarm lands inside X
+        let mut detected: Option<f64> = None;
+        for t in 415..=450 {
+            let (_, at) = edge(&mut completions, &full, t as f64);
+            if detected.is_none() && at.is_some_and(|a| a >= 420.0) {
+                detected = at;
+            }
+        }
+        let at = detected.expect("the flip's detection lands");
+        assert!(
+            at - 420.0 <= w.notice_within_secs,
+            "the detection is inside X: {at}"
+        );
+        // the held read that would spend: under the release the completion
+        // stands — the first instant, not a re-stamp
+        let (deaf, _) = fly_world(&unheard_world(), 2.0, 460.0, None, None, None);
+        let (held_done, _) = edge(&mut completions, &deaf, 450.0);
+        assert_eq!(
+            held_done,
+            Some(first),
+            "the completion stands under the release"
+        );
+        let key: CompletionKey = (
+            "g".to_string(),
+            tender(N - 1),
+            "objective_0".to_string(),
+            tender(0),
+            "param_0".to_string(),
+        );
+        assert!(
+            completions.is_released(&key),
+            "the truth alarm minted the release"
+        );
+    }
+
+    #[test]
+    fn the_hold_still_bites_without_a_truth_alarm() {
+        // A never-completed small-|gain| edge: the reference never proves
+        // alarmable, so even the flip's arrival holds — the gate bites, the
+        // CUSUM stays disarmed, and no release is minted. The 12-21
+        // false-alarm protection stands exactly as built.
+        let w = Wants::default();
+        let (full, _) = fly_world(&World::mesh(), 0.05, 456.0, None, Some(420.0), None);
+        let mut completions = Completions::default();
+        for t in [430.0, 445.0, 455.0] {
+            let ga = alarm_group_with(
+                &until(&full, t),
+                "g",
+                &tender(N - 1),
+                None,
+                &w,
+                1.0,
+                &mut completions,
+            )
+            .expect("rows");
+            let r = ga
+                .fits
+                .iter()
+                .flat_map(|f| f.relationships.iter())
+                .find(|r| r.dial_tender == tender(0) && r.dial_param == "param_0")
+                .expect("the edge is a column");
+            assert!(r.cusum.is_none(), "{t}: held, not counted: {:?}", r.cusum);
+            assert!(!r.identifiable, "{t}: the gate says why: {:?}", r.why);
+        }
+        let key: CompletionKey = (
+            "g".to_string(),
+            tender(N - 1),
+            "objective_0".to_string(),
+            tender(0),
+            "param_0".to_string(),
+        );
+        assert!(
+            !completions.is_released(&key),
+            "noise on a never-completed edge releases nothing"
+        );
+        assert_eq!(completions.at(&key), None, "never completed: no instant");
+    }
+
+    #[test]
+    fn the_release_is_per_edge() {
+        // The release rides the completion key: the flipped dial's own edge is
+        // released; the sibling edges of the same listener hold and spend
+        // exactly as before.
+        let mut completions = Completions::default();
+        let (g, l, r, d) = (
+            "g".to_string(),
+            "l".to_string(),
+            "r".to_string(),
+            "d".to_string(),
+        );
+        let flipped = (g.clone(), l.clone(), r.clone(), d.clone(), "p1".to_string());
+        let sibling = (g, l, r, d, "p2".to_string());
+        let at = completions
+            .observe(flipped.clone(), true, Some(100.0))
+            .expect("stamped");
+        completions.observe(sibling.clone(), true, Some(110.0))
+            .expect("stamped");
+        completions.release(flipped.clone());
+        // the released edge: a held read may not spend it
+        completions.observe(flipped.clone(), false, None);
+        assert_eq!(
+            completions.at(&flipped),
+            Some(at),
+            "the completion stands under the release"
+        );
+        // the sibling: no release of its own, the held read spends it as built
+        completions.observe(sibling.clone(), false, None);
+        assert_eq!(
+            completions.at(&sibling),
+            None,
+            "the sibling's completion is spent exactly as before"
+        );
+    }
+
+    #[test]
+    fn the_completion_rules_own_tests_stay_green() {
+        // No truth alarm, no release: the 12-21 completion memory is exactly
+        // as built — the first instant remembered while identifiable, spent on
+        // leaving, re-stamped with a new instant on return.
+        let mut completions = Completions::default();
+        let key: CompletionKey = (
+            "g".to_string(),
+            "l".to_string(),
+            "r".to_string(),
+            "d".to_string(),
+            "p".to_string(),
+        );
+        let at = completions
+            .observe(key.clone(), true, Some(100.0))
+            .expect("stamped");
+        completions.observe(key.clone(), true, Some(140.0));
+        assert_eq!(
+            completions.at(&key),
+            Some(at),
+            "the first instant is kept"
+        );
+        assert!(!completions.is_released(&key), "no alarm, no release");
+        assert_eq!(completions.observe(key.clone(), false, None), None, "spent");
+        assert_eq!(completions.at(&key), None);
+        let again = completions
+            .observe(key.clone(), true, Some(160.0))
+            .expect("re-stamped");
+        assert!(again > at, "a new instant, as built");
     }
 
     #[test]
