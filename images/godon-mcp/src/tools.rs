@@ -371,6 +371,83 @@ impl ToolRegistry {
                 }),
             },
             ToolDef {
+                name: "wirkwit_get",
+                description: "Get the live wirkwit - the measured map as it stands: every node and characterized edge the system currently believes in, with fitted response, confidence, and noise floor. The map is partial by design - curves exist only where the system has probed - and always aging: check freshness before trusting.",
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
+                name: "wirkwit_curves",
+                description: "Get the measured response curves: per edge, the probe levels with measured shifts and honest error bars. Curves exist only where the system has actually probed.",
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
+                name: "wirkwit_artifact",
+                description: "Get the exported map artifact: the full wirkwit with curves and metadata, as persisted at last build - the citable object.",
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
+                name: "wirkwit_predict",
+                description: "Predict the one-hop shift at a receiver for a push magnitude on a sender, from the measured map (linearized). Reads never touch the system.",
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "sender_id": { "type": "string", "description": "The node to push" },
+                        "impulse_scale": { "type": "number", "description": "Push magnitude" }
+                    },
+                    "required": ["sender_id", "impulse_scale"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
+                name: "wirkwit_predict_multihop",
+                description: "Predict the composed cascade shift along a measured path (P3 composition, linearized). Reads never touch the system.",
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "sender_id": { "type": "string", "description": "The node to push" },
+                        "impulse_scale": { "type": "number", "description": "Push magnitude" }
+                    },
+                    "required": ["sender_id", "impulse_scale"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
+                name: "wirkwit_impact",
+                description: "What has a given systemtender's probing moved: the measured impact of its pushes across the map.",
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "systemtender_id": { "type": "string", "description": "UUID of the systemtender" }
+                    },
+                    "required": ["systemtender_id"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
+                name: "wirkwit_causes",
+                description: "What feeds a given systemtender's nodes: the measured causes upstream of its patch of the map.",
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "systemtender_id": { "type": "string", "description": "UUID of the systemtender" }
+                    },
+                    "required": ["systemtender_id"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
                 name: "connectome_get",
                 description: "Get the live map: every node and characterized edge the system currently believes in, with fitted response, confidence, and noise floor. The map is partial by design - curves exist only where the system has probed - and always aging: check freshness before trusting.",
                 input_schema: serde_json::json!({
@@ -592,10 +669,10 @@ impl ToolRegistry {
                     .delete(&format!("/wishes/{}", urlencoding::encode(id)))
                     .await
             }
-            "connectome_get" => self.causal_client.get("/graph").await,
-            "connectome_curves" => self.causal_client.get("/curves").await,
-            "connectome_artifact" => self.causal_client.get("/artifact").await,
-            "connectome_predict" => {
+            "wirkwit_get" | "connectome_get" => self.causal_client.get("/graph").await,
+            "wirkwit_curves" | "connectome_curves" => self.causal_client.get("/curves").await,
+            "wirkwit_artifact" | "connectome_artifact" => self.causal_client.get("/artifact").await,
+            "wirkwit_predict" | "connectome_predict" => {
                 let sender = args["sender_id"]
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("sender_id required"))?;
@@ -607,7 +684,7 @@ impl ToolRegistry {
                     )
                     .await
             }
-            "connectome_predict_multihop" => {
+            "wirkwit_predict_multihop" | "connectome_predict_multihop" => {
                 let sender = args["sender_id"]
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("sender_id required"))?;
@@ -619,13 +696,13 @@ impl ToolRegistry {
                     )
                     .await
             }
-            "connectome_impact" => {
+            "wirkwit_impact" | "connectome_impact" => {
                 require_id(id, "systemtender_id")?;
                 self.causal_client
                     .get(&format!("/impact/{}", urlencoding::encode(id)))
                     .await
             }
-            "connectome_causes" => {
+            "wirkwit_causes" | "connectome_causes" => {
                 require_id(id, "systemtender_id")?;
                 self.causal_client
                     .get(&format!("/causes/{}", urlencoding::encode(id)))
@@ -1012,6 +1089,26 @@ mod wire_tests {
         assert_eq!(out, serde_json::json!({"nodes":[]}));
         assert_eq!(causal.recorded(), vec![("GET".into(), "/graph".into())]);
         // the main client stayed unspoken to
+        assert!(f.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wirkwit_tools_answer_and_the_former_names_stay_aliases() {
+        // the map's own name is the tool name; the former name still answers
+        let causal = FakeApi::start(vec![ok_json(r#"{"nodes":[]}"#), ok_json(r#"{"nodes":[]}"#)]);
+        let f = FakeApi::start(vec![]);
+        let r = f.registry(&causal);
+        for name in ["wirkwit_get", "connectome_get"] {
+            let out = r.call_tool(name, serde_json::json!({})).await.unwrap();
+            assert_eq!(out, serde_json::json!({"nodes":[]}));
+        }
+        assert_eq!(
+            causal.recorded(),
+            vec![
+                ("GET".into(), "/graph".into()),
+                ("GET".into(), "/graph".into())
+            ]
+        );
         assert!(f.recorded().is_empty());
     }
 

@@ -222,8 +222,11 @@ async fn handle_request(
         };
     }
 
-    // /api/connectome — proxy to godon-causal for the full graph
-    if path_parts.len() == 2 && path_parts[0] == "api" && path_parts[1] == "connectome" {
+    // /api/wirkwit (alias /api/connectome) — proxy to godon-causal for the full graph
+    if path_parts.len() == 2
+        && path_parts[0] == "api"
+        && (path_parts[1] == "wirkwit" || path_parts[1] == "connectome")
+    {
         let causal_url = format!("{}/graph", state.causal_url);
         return match state.http_client.get(&causal_url).send() {
             Ok(response) if response.status().is_success() => {
@@ -764,6 +767,21 @@ mod wire_tests {
         });
         assert_eq!(status, StatusCode::OK);
         assert!(ctype.unwrap().starts_with("application/json"));
+        assert_eq!(body, r#"{"nodes": 7}"#);
+        assert_eq!(causal.requests(), vec!["GET /graph HTTP/1.1".to_string()]);
+
+        // /api/wirkwit: the same proxy under the map's own name
+        let causal = FakeUpstream::start(vec![ok(r#"{"nodes": 7}"#)]);
+        let s = state("http://127.0.0.1:1", "http://127.0.0.1:1", &causal.url());
+        let (status, body, _) = futures::executor::block_on(async {
+            body_text(
+                handle_request(get("/api/wirkwit"), s.clone())
+                    .await
+                    .unwrap(),
+            )
+            .await
+        });
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(body, r#"{"nodes": 7}"#);
         assert_eq!(causal.requests(), vec!["GET /graph HTTP/1.1".to_string()]);
 
