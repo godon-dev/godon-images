@@ -26,20 +26,21 @@ jobs:
 
     - name: Get latest CLI version
       id: version
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
         if [ -n "${{ github.event.inputs.VERSION }}" ]; then
           VERSION="${{ github.event.inputs.VERSION }}"
           echo "Using provided VERSION: $VERSION"
         else
           echo "Fetching latest release tag from godon-cli repo..."
-          LATEST_TAG=$(curl -s https://api.github.com/repos/godon-dev/godon-cli/releases/latest | jq -r '.tag_name')
+          LATEST_TAG=$(curl -s -u "x-access-token:${GH_TOKEN}" https://api.github.com/repos/godon-dev/godon-cli/releases/latest | jq -r '.tag_name')
           if [ "$LATEST_TAG" = "null" ] || [ -z "$LATEST_TAG" ]; then
-            echo "No release tags found, falling back to 0.2.0"
-            VERSION="0.2.0"
-          else
-            VERSION="$LATEST_TAG"
-            echo "Found latest tag: $VERSION"
+            echo "No latest release found for godon-cli - refusing to guess a version (an older fallback once shipped a stale :latest)"
+            exit 1
           fi
+          VERSION="$LATEST_TAG"
+          echo "Found latest tag: $VERSION"
         fi
         echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
 
