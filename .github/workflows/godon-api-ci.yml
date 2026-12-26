@@ -24,6 +24,10 @@ jobs:
       with:
         fetch-depth: 1
 
+    - name: The API spec parses
+      run: |
+        python3 -c "import yaml; yaml.safe_load(open('images/godon-api/openapi.yml')); print('openapi.yml parses')"
+
     - name: Setup Nix
       uses: cachix/install-nix-action@v22
       with:
