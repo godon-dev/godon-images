@@ -106,7 +106,8 @@ pub struct Completions {
 
 impl Completions {
     /// Observe one relationship: identifiable → its first instant (remembered
-    /// or newly stamped); not → `None`, and the memory is spent.
+    /// or newly stamped); not → `None`, and the memory is spent — unless the
+    /// completion stands under a release, which a truth alarm keeps standing.
     pub fn observe(
         &mut self,
         key: CompletionKey,
@@ -114,7 +115,11 @@ impl Completions {
         now: Option<f64>,
     ) -> Option<f64> {
         if !identifiable {
-            self.first.remove(&key);
+            // the release (ruled 12-26): a completion under a truth alarm is
+            // not spent — the reference proved it can see a flip
+            if !self.released.contains(&key) {
+                self.first.remove(&key);
+            }
             return None;
         }
         let now = now?;
@@ -1595,7 +1600,12 @@ pub fn alarm_group_with(
             let samples_ok =
                 (f.n as f64) >= (wants.min_samples_per_column as f64) * (f.p as f64).max(1.0);
             let needed_bars = k * (f.n as f64).sqrt() / 2.0;
-            if !(bars >= needed_bars && samples_ok) {
+            // THE RELEASE (ruled 12-26): a truth alarm on a completed edge
+            // proved the reference alarmable — the hold does not bind that
+            // edge again, and the mixing a flip's own transient causes does
+            // not spend it. Edges never completed, and reads before any
+            // alarm, hold exactly as before.
+            if !(bars >= needed_bars && samples_ok) && !completions.is_released(&key) {
                 completions.observe(key, false, None);
                 relationships.push(RelationshipAlarm {
                     dial_tender: rel.dial_tender.clone(),
@@ -1623,7 +1633,7 @@ pub fn alarm_group_with(
                 continue;
             }
             let gain_old = this.gain;
-            let complete_at = completions.observe(key, true, Some(now));
+            let complete_at = completions.observe(key.clone(), true, Some(now));
             // The partial test: this dial held at its REFERENCE gain, every other
             // moving column re-fitted freely over the detection window. What the
             // others cannot explain — whichever of them moved — is this dial's
@@ -1819,6 +1829,12 @@ pub fn alarm_group_with(
                     latched_at: 0.0,
                 }
             });
+            // the truth alarm releases the hold (ruled 12-26): the CUSUM
+            // crossed on a relationship whose completion stands — the
+            // reference saw a flip move the residual
+            if complete_at.is_some() && last.is_some() {
+                completions.release(key);
+            }
             let (s_pos, s_neg) = cusum.sums();
             let zs: Vec<f64> = fed.iter().map(|s| s.1).collect();
             let z_mean = if zs.is_empty() {
@@ -5496,18 +5512,20 @@ mod tests {
             N - 1,
         );
         let mut completions = Completions::default();
-        let mut edge = |c: &mut Completions, stream: &Buffers, t_end: f64| -> (Option<f64>, Option<f64>) {
-            let ga = alarm_group_with(&until(stream, t_end), "g", &tender(N - 1), None, &w, 1.0, c)
-                .expect("rows");
-            let r = ga
-                .fits
-                .iter()
-                .flat_map(|f| f.relationships.iter())
-                .find(|r| r.dial_tender == tender(0) && r.dial_param == "param_0")
-                .expect("the flipped edge is a column");
-            let at = r.cusum.as_ref().and_then(|c| c.last.as_ref()).map(|a| a.at);
-            (r.complete_at, at)
-        };
+        let edge =
+            |c: &mut Completions, stream: &Buffers, t_end: f64| -> (Option<f64>, Option<f64>) {
+                let ga =
+                    alarm_group_with(&until(stream, t_end), "g", &tender(N - 1), None, &w, 1.0, c)
+                        .expect("rows");
+                let r = ga
+                    .fits
+                    .iter()
+                    .flat_map(|f| f.relationships.iter())
+                    .find(|r| r.dial_tender == tender(0) && r.dial_param == "param_0")
+                    .expect("the flipped edge is a column");
+                let at = r.cusum.as_ref().and_then(|c| c.last.as_ref()).map(|a| a.at);
+                (r.complete_at, at)
+            };
         // before the flip: the edge completes
         let (done, _) = edge(&mut completions, &full, 410.0);
         let first = done.expect("the flipped edge completes before the flip");
@@ -5607,7 +5625,8 @@ mod tests {
         let at = completions
             .observe(flipped.clone(), true, Some(100.0))
             .expect("stamped");
-        completions.observe(sibling.clone(), true, Some(110.0))
+        completions
+            .observe(sibling.clone(), true, Some(110.0))
             .expect("stamped");
         completions.release(flipped.clone());
         // the released edge: a held read may not spend it
@@ -5643,11 +5662,7 @@ mod tests {
             .observe(key.clone(), true, Some(100.0))
             .expect("stamped");
         completions.observe(key.clone(), true, Some(140.0));
-        assert_eq!(
-            completions.at(&key),
-            Some(at),
-            "the first instant is kept"
-        );
+        assert_eq!(completions.at(&key), Some(at), "the first instant is kept");
         assert!(!completions.is_released(&key), "no alarm, no release");
         assert_eq!(completions.observe(key.clone(), false, None), None, "spent");
         assert_eq!(completions.at(&key), None);
