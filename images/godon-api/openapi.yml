@@ -1131,7 +1131,7 @@ paths:
     get:
       tags: [wirkwit]
       summary: Get the live wirkwit - the measured map as it stands
-      description: Every node and characterized edge the system currently believes in, with fitted response, confidence, and noise floor. Partial by design - curves exist only where probed - and always aging: check freshness before trusting. Replaces /connectome (kept as an alias).
+      description: Every node and characterized edge the system currently believes in, with fitted response, confidence, and noise floor. Partial by design - curves exist only where probed - and always aging - check freshness before trusting. Replaces /connectome (kept as an alias).
       responses:
         '200':
           description: The live map
