@@ -13,12 +13,6 @@ use tokio_postgres::Client;
 pub const DEFAULT_GROUP: &str = "default";
 
 pub async fn ensure_wirkwits_table(client: &Client) -> Result<(), tokio_postgres::Error> {
-    // The table wore the map's former name until the paper-word rename;
-    // carry its rows under the new name - a rename, never a rebuild.
-    client
-        .execute("ALTER TABLE IF EXISTS connectomes RENAME TO wirkwits", &[])
-        .await?;
-
     // YB does not reliably apply ALTER COLUMN TYPE (0.19.0 created the
     // column as JSONB and the ignored ALTER left it there - bit Sep 11,
     // persist failed with "error serializing parameter 1"). A non-TEXT
