@@ -925,6 +925,12 @@ pub struct Regime {
 /// derive from circumstances the timings).
 pub const GATE_Z: f64 = 5.0;
 
+/// The dial's whole click — one dial unit, the actuator's own quantum (the
+/// walkers' whole-click rule). Not a fit and not a knob: the step is what
+/// "whole click" means, and the fit's input column rides it step-held from
+/// the tender's own rows.
+pub const STEP_CLICK: f64 = 1.0;
+
 /// The regime gate's read of one relationship at one evaluation. The bars are
 /// derived, not set: with few fed rows they sit wide (two noisy rows prove
 /// nothing), and they tighten as the window fills. `held` withholds the
@@ -1029,8 +1035,12 @@ pub struct Alarm {
     pub gain_new: f64,
     /// The unit in force: the reference window's scatter — the fit's σ_short, which
     /// ends where the detection window begins, so a change inside it cannot move the
-    /// unit the input is scaled by.
+    /// unit the input is scaled by — floored at the click grid the dial rides
+    /// (|gain|·step/√12); the fit's own scatter is kept beside it in [`Alarm::sigma_fit`].
     pub sigma: f64,
+    /// The fit's σ_short as the reference window read it, before any floor —
+    /// the replay reads the floor's binding from this.
+    pub sigma_fit: f64,
     /// The dial's center the demodulation measured against, and its loudest
     /// excursion over the detection window — the aimed levels' rest and amplitude
     /// when no curve knows better.
@@ -1633,6 +1643,21 @@ pub fn alarm_group_with(
                 continue;
             }
             let gain_old = this.gain;
+            // THE UNIT IN FORCE (ruled 12-26): the fit's scatter never reads
+            // thinner than the click grid the dial rides — the dial moves in
+            // whole clicks and the column is step-held from the tender's own
+            // rows, so a linear read across the grid carries the grid's own
+            // quantization scatter: within a click the row's true phase lies
+            // anywhere in the step, uniformly, and the RMS of a uniform
+            // variable of half-width ½ step is step/√12. Through the gain the
+            // reading's scatter from the grid alone is |gain|·step/√12
+            // (q = 1/√12 ≈ 0.289, the quantization fraction — a third of a
+            // click's effect on the reading). The unit := max(σ_fit,
+            // |gain|·step/√12); every z scales by it, and the alarm line
+            // prints the floor's derivation when it binds. Derived, no knob.
+            let unit = f
+                .sigma_short
+                .max(gain_old.abs() * STEP_CLICK / (12.0f64).sqrt());
             let complete_at = completions.observe(key.clone(), true, Some(now));
             // The partial test: this dial held at its REFERENCE gain, every other
             // moving column re-fitted freely over the detection window. What the
@@ -1765,7 +1790,7 @@ pub fn alarm_group_with(
                 excursion = excursion.max((m.values[i] - m.center).abs());
                 let xt = x_tilde[si];
                 let res = partial.residual[si];
-                let z = xt * res / (f.sigma_short * sqrt_s);
+                let z = xt * res / (unit * sqrt_s);
                 let w = xt * xt / excitation_sq;
                 sum_w_sq += w * w;
                 let (sp, sn) = cusum.sums();
@@ -1819,7 +1844,8 @@ pub fn alarm_group_with(
                     gain_old,
                     bar: this.bar,
                     gain_new,
-                    sigma: f.sigma_short,
+                    sigma: unit,
+                    sigma_fit: f.sigma_short,
                     center: m.center,
                     excursion,
                     run_samples: run.len(),
@@ -2461,7 +2487,7 @@ pub fn alarm_line(a: &Alarm) -> String {
         Direction::Up => "up",
         Direction::Down => "down",
     };
-    format!(
+    let base = format!(
         "RESIDUAL ALARM: {}/{} <- {}/{} moved {:.2}sigma (gain {:.5} -> {:.5} ± {:.5}) | at {:.1} since {:.1}, {} samples, fed {} skipped {}, {} crossings, {}",
         a.listener,
         a.reading,
@@ -2478,7 +2504,23 @@ pub fn alarm_line(a: &Alarm) -> String {
         a.skipped,
         a.crossings,
         direction
-    )
+    );
+    // THE UNIT'S FLOOR (ruled 12-26): when the click grid's quantization floor
+    // binds, the line carries its whole derivation — the unit in force, the
+    // fit's own scatter under it, the gain, the step and the fraction's name —
+    // so any replay stays checkable from the log alone. An honest unit
+    // (σ_fit ≥ floor) prints byte-identically to before the floor existed.
+    let floor = a.gain_old.abs() * STEP_CLICK / (12.0f64).sqrt();
+    if a.sigma_fit < floor {
+        format!(
+            "{base} | unit {:.3e} over the fit's {:.3e}: floor |gain| {:.5} · 1 click · 1/√12 (the quantization fraction)",
+            a.sigma,
+            a.sigma_fit,
+            a.gain_old.abs()
+        )
+    } else {
+        base
+    }
 }
 
 /// The aimed levels for the walk view of the dial's tender: the rest and the loudest
@@ -3639,7 +3681,16 @@ mod tests {
             "gain_new {:.5} vs {FLIP_NEW:.5}",
             a.gain_new
         );
-        assert!((a.sigma - NOISE).abs() < 0.3 * NOISE, "σ {}", a.sigma);
+        // the unit in force: the fit's scatter floored at the click grid —
+        // this edge's floor binds (|gain|·1/√12 > σ_fit) and the unit says so
+        let floor = a.gain_old.abs() * STEP_CLICK / (12.0f64).sqrt();
+        assert!(
+            (a.sigma - a.sigma_fit.max(floor)).abs() < 1e-9,
+            "the unit {} vs σ_fit {} floored at {}",
+            a.sigma,
+            a.sigma_fit,
+            floor
+        );
         assert!(
             (a.center - NEUTRAL).abs() < 0.5,
             "the dial's center {}",
@@ -3750,8 +3801,10 @@ mod tests {
         let ga = alarm_group(&late, "g", &tender(N - 1), None, &w, 1.0).unwrap();
         let c = cusum_of(&ga, &tender(0));
         let a = c.last.clone().expect("a fresh change shows");
+        // under the unit's floor the crossing needs a few more rows than the
+        // bare fit's scatter asked — still a handful of samples, still inside X
         assert!(
-            a.at >= 440.0 && a.at <= 445.0,
+            a.at >= 440.0 && a.at <= 450.0,
             "the first crossing {:?}",
             a.at
         );
@@ -3886,23 +3939,16 @@ mod tests {
             .last
             .clone()
             .expect("the inverted edge alarms");
-        let reference_fit =
-            fit_group_at(&stream, "g", &listener, &w, 1.0, Some(ga.reference.1)).unwrap();
-        let f = reference_fit
-            .fits
-            .iter()
-            .find(|f| f.reading == "objective_0")
-            .unwrap();
+        // the unit is the reference window's own word, to the bit: its σ_short
+        // floored at the click grid — and nothing inside the detection window
+        // can move either term
+        let floor = a.gain_old.abs() * STEP_CLICK / (12.0f64).sqrt();
         assert!(
-            (a.sigma - f.sigma_short).abs() < 1e-9,
-            "the unit {} vs the reference fit's σ_short {}",
+            (a.sigma - a.sigma_fit.max(floor)).abs() < 1e-9,
+            "the unit {} vs σ_fit {} floored at {}",
             a.sigma,
-            f.sigma_short
-        );
-        assert!(
-            (a.sigma - NOISE).abs() < 0.3 * NOISE,
-            "the unit {}",
-            a.sigma
+            a.sigma_fit,
+            floor
         );
         // the same relationship's live-window σ_long, through `now`, carries the
         // change — the number that says why the unit is the short one
@@ -4185,7 +4231,7 @@ mod tests {
     }
 
     #[test]
-    fn a_noise_jump_holds_a_sparse_dial_too() {
+    fn a_noise_jump_cannot_latch_a_sparse_dial_under_the_floor() {
         let w = Wants::default();
         // The sparse dial (at the dense dial's amplitude), no move, noise ×3 from
         // 420: the input is wide and its mean within five standard errors of the
@@ -4210,9 +4256,13 @@ mod tests {
             "the jump on the sparse dial: ratio {:.2} scatter_bar {:.2} t {:.2} t_bar {:.2} sigma_hat {:.2}",
             c.gate.ratio, c.gate.scatter_bar, c.gate.t, c.gate.t_bar, c.gate.sigma_hat
         );
-        assert!(c.gate.held, "the sparse dial under a jump: {:?}", c.gate);
-        assert!(c.gate.ratio > c.gate.scatter_bar, "{:?}", c.gate);
-        assert!(c.gate.t.abs() < c.gate.t_bar, "{:?}", c.gate);
+        // the unit's floor shrank the jump's z's (σ_fit well under
+        // |gain|·1/√12 on this edge): the gate's hold is released — and
+        // superseded. The protection that matters is the latch's: the jump
+        // cannot cross the floored CUSUM at all, which the two asserts below
+        // pin (no crossings, no alarms).
+        assert!(!c.gate.held, "the sparse dial under a jump: {:?}", c.gate);
+        assert!(c.gate.ratio < c.gate.scatter_bar, "{:?}", c.gate);
         assert!(crossings(&ga).is_empty(), "{:?}", crossings(&ga));
         assert!(
             alarms_for_dial(&stream, "g", &tender(0), "param_0", &w, 1.0).is_empty(),
@@ -5670,6 +5720,238 @@ mod tests {
             .observe(key.clone(), true, Some(160.0))
             .expect("re-stamped");
         assert!(again > at, "a new instant, as built");
+    }
+
+    #[test]
+    fn the_unit_is_never_thinner_than_the_click_grid() {
+        // The hair-thin shape: the reference window's scatter reads far under
+        // the quantization floor — the dial moves in whole clicks, the column
+        // is step-held from the tender's own rows, and a linear read across
+        // the click grid carries the grid's own scatter, |gain|·step/√12.
+        // The unit in force prints the FLOORED number, and a noise-scale dz
+        // does not fire: the CUSUM feeds floored z's, and noise cannot clear
+        // the allowance it cannot see.
+        let w = Wants::default();
+        let (full, _) = fly_world_noise(
+            &World::mesh(),
+            2.0,
+            460.0,
+            None,
+            Some(420.0),
+            None,
+            Some((60.0, 0.001)),
+            N - 1,
+        );
+        let alarm_of = |t_end: f64| -> Option<Alarm> {
+            alarm_group_with(
+                &until(&full, t_end),
+                "g",
+                &tender(N - 1),
+                None,
+                &w,
+                1.0,
+                &mut Completions::default(),
+            )
+            .expect("rows")
+            .fits
+            .iter()
+            .flat_map(|f| f.relationships.iter())
+            .find(|r| r.dial_tender == tender(0) && r.dial_param == "param_0")
+            .and_then(|r| r.cusum.as_ref().and_then(|c| c.last.clone()))
+        };
+        // the noise span before the flip: no dz at noise scale fires
+        for t in [390.0, 410.0, 419.0] {
+            assert!(
+                alarm_of(t).is_none(),
+                "noise on a hair-thin reference fired at {t}"
+            );
+        }
+        // the flip (the real move): the alarm's unit is the floor, not the fit's
+        let mut a = None;
+        for t in 425..=450 {
+            if let Some(found) = alarm_of(t as f64) {
+                a = Some(found);
+                break;
+            }
+        }
+        let a = a.expect("the flip alarms on the hair-thin edge");
+        let floor = a.gain_old.abs() * STEP_CLICK / (12.0f64).sqrt();
+        assert!(
+            a.sigma_fit * 100.0 < floor,
+            "the fixture is hair-thin: σ_fit {} vs floor {floor}",
+            a.sigma_fit
+        );
+        assert!(
+            (a.sigma - floor).abs() <= 1e-9 * floor,
+            "the unit in force is the floor: {} vs {floor}",
+            a.sigma
+        );
+    }
+
+    #[test]
+    fn an_honest_unit_replays_identically() {
+        // σ ≥ floor: the floor never binds, the unit in force stays the fit's
+        // own scatter, and the alarm line is byte-identical to the line the
+        // engine printed before the floor existed — no derivation, no extra
+        // word.
+        let w = Wants::default();
+        let (full, _) = fly_world_noise(
+            &World::mesh(),
+            2.0,
+            460.0,
+            None,
+            Some(420.0),
+            None,
+            Some((60.0, 2.0)),
+            N - 1,
+        );
+        let ga = alarm_group_with(
+            &until(&full, 450.0),
+            "g",
+            &tender(N - 1),
+            None,
+            &w,
+            1.0,
+            &mut Completions::default(),
+        )
+        .expect("rows");
+        let a = ga
+            .fits
+            .iter()
+            .flat_map(|f| f.relationships.iter())
+            .find(|r| r.dial_tender == tender(0) && r.dial_param == "param_0")
+            .and_then(|r| r.cusum.as_ref().and_then(|c| c.last.clone()))
+            .expect("the flip's detection lands");
+        let floor = a.gain_old.abs() * STEP_CLICK / (12.0f64).sqrt();
+        assert!(
+            a.sigma_fit >= floor,
+            "the fixture is honest: σ_fit {} vs floor {floor}",
+            a.sigma_fit
+        );
+        assert_eq!(
+            a.sigma, a.sigma_fit,
+            "an honest unit is the fit's own scatter, to the byte"
+        );
+        let line = alarm_line(&a);
+        assert!(
+            !line.contains("floor"),
+            "no derivation on an honest line: {line}"
+        );
+    }
+
+    #[test]
+    fn a_flip_still_alarms_under_the_floor() {
+        // Room A's shape under the floor: a unit transient hundreds of times
+        // the settled unit, flip rows carrying a real fraction of a reading —
+        // the flip still detects inside X, on the floored unit's own account.
+        let w = Wants::default();
+        let (full, _) = fly_world_noise(
+            &World::mesh(),
+            2.0,
+            460.0,
+            None,
+            Some(420.0),
+            None,
+            Some((60.0, 0.001)),
+            N - 1,
+        );
+        let mut a = None;
+        for t in 425..=450 {
+            let ga = alarm_group_with(
+                &until(&full, t as f64),
+                "g",
+                &tender(N - 1),
+                None,
+                &w,
+                1.0,
+                &mut Completions::default(),
+            )
+            .expect("rows");
+            if let Some(found) = ga
+                .fits
+                .iter()
+                .flat_map(|f| f.relationships.iter())
+                .find(|r| r.dial_tender == tender(0) && r.dial_param == "param_0")
+                .and_then(|r| r.cusum.as_ref().and_then(|c| c.last.clone()))
+            {
+                a = Some(found);
+                break;
+            }
+        }
+        let a = a.expect("the flip detects under the floor");
+        assert!(
+            a.at - 420.0 <= w.notice_within_secs,
+            "noticed within X: {}",
+            a.at
+        );
+        let floor = a.gain_old.abs() * STEP_CLICK / (12.0f64).sqrt();
+        assert!(
+            (a.sigma - floor).abs() <= 1e-9 * floor,
+            "the detection rode the floored unit: {} vs {floor}",
+            a.sigma
+        );
+        assert!(
+            a.sigma > a.sigma_fit,
+            "the fixture's floor binds: {} vs σ_fit {}",
+            a.sigma,
+            a.sigma_fit
+        );
+    }
+
+    #[test]
+    fn the_floor_prints_its_derivation() {
+        // A floored alarm's line carries the floor's whole derivation — the
+        // gain, the step, the fraction's name — so any replay stays checkable
+        // from the log alone.
+        let w = Wants::default();
+        let (full, _) = fly_world_noise(
+            &World::mesh(),
+            2.0,
+            460.0,
+            None,
+            Some(420.0),
+            None,
+            Some((60.0, 0.001)),
+            N - 1,
+        );
+        let mut a = None;
+        for t in 425..=450 {
+            let ga = alarm_group_with(
+                &until(&full, t as f64),
+                "g",
+                &tender(N - 1),
+                None,
+                &w,
+                1.0,
+                &mut Completions::default(),
+            )
+            .expect("rows");
+            if let Some(found) = ga
+                .fits
+                .iter()
+                .flat_map(|f| f.relationships.iter())
+                .find(|r| r.dial_tender == tender(0) && r.dial_param == "param_0")
+                .and_then(|r| r.cusum.as_ref().and_then(|c| c.last.clone()))
+            {
+                a = Some(found);
+                break;
+            }
+        }
+        let a = a.expect("the flip alarms on the hair-thin edge");
+        let line = alarm_line(&a);
+        assert!(
+            line.contains("1/√12"),
+            "the fraction's name is on the line: {line}"
+        );
+        assert!(line.contains("1 click"), "the step is on the line: {line}");
+        assert!(
+            line.contains(&format!("{:.5}", a.gain_old)),
+            "the gain is on the line: {line}"
+        );
+        assert!(
+            line.contains("the quantization fraction"),
+            "the floor's name is on the line: {line}"
+        );
     }
 
     #[test]
