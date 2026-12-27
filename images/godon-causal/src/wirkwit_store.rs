@@ -16,10 +16,7 @@ pub async fn ensure_wirkwits_table(client: &Client) -> Result<(), tokio_postgres
     // The table wore the map's former name until the paper-word rename;
     // carry its rows under the new name - a rename, never a rebuild.
     client
-        .execute(
-            "ALTER TABLE IF EXISTS connectomes RENAME TO wirkwits",
-            &[],
-        )
+        .execute("ALTER TABLE IF EXISTS connectomes RENAME TO wirkwits", &[])
         .await?;
 
     // YB does not reliably apply ALTER COLUMN TYPE (0.19.0 created the
@@ -38,9 +35,7 @@ pub async fn ensure_wirkwits_table(client: &Client) -> Result<(), tokio_postgres
         .unwrap_or_else(|_| "absent".to_string());
 
     if ty != "text" {
-        client
-            .execute("DROP TABLE IF EXISTS wirkwits", &[])
-            .await?;
+        client.execute("DROP TABLE IF EXISTS wirkwits", &[]).await?;
     }
 
     client

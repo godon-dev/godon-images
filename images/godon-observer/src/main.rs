@@ -223,10 +223,7 @@ async fn handle_request(
     }
 
     // /api/wirkwit — proxy to godon-causal for the full graph
-    if path_parts.len() == 2
-        && path_parts[0] == "api"
-        && path_parts[1] == "wirkwit"
-    {
+    if path_parts.len() == 2 && path_parts[0] == "api" && path_parts[1] == "wirkwit" {
         let causal_url = format!("{}/graph", state.causal_url);
         return match state.http_client.get(&causal_url).send() {
             Ok(response) if response.status().is_success() => {

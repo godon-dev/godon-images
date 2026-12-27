@@ -2,7 +2,6 @@ mod ambience_store;
 mod ambiences;
 mod artifact;
 mod characterizer;
-mod wirkwit_store;
 mod curve_store;
 mod detector;
 mod graph;
@@ -15,6 +14,7 @@ mod seek_plan;
 mod steer;
 mod stream_fit;
 mod trial_reader;
+mod wirkwit_store;
 mod wish_book;
 
 use axum::{
@@ -420,10 +420,7 @@ impl AppState {
     }
 
     async fn set_wirkwit(&self, group: &str, graph: CausalGraph) {
-        self.wirkwits
-            .write()
-            .await
-            .insert(group.to_string(), graph);
+        self.wirkwits.write().await.insert(group.to_string(), graph);
     }
 }
 
