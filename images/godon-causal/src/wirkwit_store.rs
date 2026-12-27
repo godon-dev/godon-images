@@ -1,8 +1,8 @@
-// ─── Connectome store ────────────────────────────────────────────────
+// ─── Wirkwit store ────────────────────────────────────────────────
 //
-// Durable per-group connectomes. The map an engine serves is an
+// Durable per-group wirkwits. The map an engine serves is an
 // object: /build derives it, upload reinstates it, the archive DB
-// keeps it alive across restarts. One connectome per inference group
+// keeps it alive across restarts. One wirkwit per inference group
 // - the grain the substrate already speaks (observations, heartbeats,
 // standing params are all group-scoped).
 
@@ -12,7 +12,16 @@ use tokio_postgres::Client;
 
 pub const DEFAULT_GROUP: &str = "default";
 
-pub async fn ensure_connectomes_table(client: &Client) -> Result<(), tokio_postgres::Error> {
+pub async fn ensure_wirkwits_table(client: &Client) -> Result<(), tokio_postgres::Error> {
+    // The table wore the map's former name until the paper-word rename;
+    // carry its rows under the new name - a rename, never a rebuild.
+    client
+        .execute(
+            "ALTER TABLE IF EXISTS connectomes RENAME TO wirkwits",
+            &[],
+        )
+        .await?;
+
     // YB does not reliably apply ALTER COLUMN TYPE (0.19.0 created the
     // column as JSONB and the ignored ALTER left it there - bit Sep 11,
     // persist failed with "error serializing parameter 1"). A non-TEXT
@@ -21,7 +30,7 @@ pub async fn ensure_connectomes_table(client: &Client) -> Result<(), tokio_postg
     let ty: String = client
         .query_one(
             "SELECT data_type FROM information_schema.columns \
-             WHERE table_name = 'connectomes' AND column_name = 'artifact'",
+             WHERE table_name = 'wirkwits' AND column_name = 'artifact'",
             &[],
         )
         .await
@@ -30,13 +39,13 @@ pub async fn ensure_connectomes_table(client: &Client) -> Result<(), tokio_postg
 
     if ty != "text" {
         client
-            .execute("DROP TABLE IF EXISTS connectomes", &[])
+            .execute("DROP TABLE IF EXISTS wirkwits", &[])
             .await?;
     }
 
     client
         .execute(
-            "CREATE TABLE IF NOT EXISTS connectomes (\
+            "CREATE TABLE IF NOT EXISTS wirkwits (\
              group_id VARCHAR(64) PRIMARY KEY, \
              artifact TEXT NOT NULL, \
              updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
@@ -46,14 +55,14 @@ pub async fn ensure_connectomes_table(client: &Client) -> Result<(), tokio_postg
         .map(|_| ())
 }
 
-pub async fn upsert_connectome(
+pub async fn upsert_wirkwit(
     client: &Client,
     group_id: &str,
     artifact_json: &str,
 ) -> Result<(), tokio_postgres::Error> {
     client
         .execute(
-            "INSERT INTO connectomes (group_id, artifact, updated_at) \
+            "INSERT INTO wirkwits (group_id, artifact, updated_at) \
              VALUES ($1, $2::text, NOW()) \
              ON CONFLICT (group_id) DO UPDATE \
              SET artifact = EXCLUDED.artifact, updated_at = NOW()",
@@ -63,12 +72,12 @@ pub async fn upsert_connectome(
         .map(|_| ())
 }
 
-pub async fn load_connectomes(
+pub async fn load_wirkwits(
     client: &Client,
 ) -> Result<Vec<(String, CausalGraph)>, tokio_postgres::Error> {
     let rows = client
         .query(
-            "SELECT group_id, CAST(artifact AS TEXT) FROM connectomes ORDER BY group_id",
+            "SELECT group_id, CAST(artifact AS TEXT) FROM wirkwits ORDER BY group_id",
             &[],
         )
         .await?;
@@ -79,7 +88,7 @@ pub async fn load_connectomes(
         let json_str: String = row.get(1);
         match import_artifact(&json_str) {
             Ok(graph) => out.push((group_id, graph)),
-            Err(e) => log::error!("skipping corrupt connectome '{}': {}", group_id, e),
+            Err(e) => log::error!("skipping corrupt wirkwit '{}': {}", group_id, e),
         }
     }
     Ok(out)
