@@ -925,12 +925,6 @@ pub struct Regime {
 /// derive from circumstances the timings).
 pub const GATE_Z: f64 = 5.0;
 
-/// The dial's whole click — one dial unit, the actuator's own quantum (the
-/// walkers' whole-click rule). Not a fit and not a knob: the step is what
-/// "whole click" means, and the fit's input column rides it step-held from
-/// the tender's own rows.
-pub const STEP_CLICK: f64 = 1.0;
-
 /// The regime gate's read of one relationship at one evaluation. The bars are
 /// derived, not set: with few fed rows they sit wide (two noisy rows prove
 /// nothing), and they tighten as the window fills. `held` withholds the
@@ -1653,11 +1647,12 @@ pub fn alarm_group_with(
             // reading's scatter from the grid alone is |gain|·step/√12
             // (q = 1/√12 ≈ 0.289, the quantization fraction — a third of a
             // click's effect on the reading). The unit := max(σ_fit,
-            // |gain|·step/√12); every z scales by it, and the alarm line
-            // prints the floor's derivation when it binds. Derived, no knob.
-            let unit = f
-                .sigma_short
-                .max(gain_old.abs() * STEP_CLICK / (12.0f64).sqrt());
+            // |gain|/√12 — the click is one unit of the fit's input column (the
+            // dial in clicks), so the grid's within-click RMS enters as a
+            // fraction of a column unit; every z scales by it, and the alarm
+            // line prints the floor's derivation when it binds. Derived, no
+            // knob, no declared number.
+            let unit = f.sigma_short.max(gain_old.abs() / (12.0f64).sqrt());
             let complete_at = completions.observe(key.clone(), true, Some(now));
             // The partial test: this dial held at its REFERENCE gain, every other
             // moving column re-fitted freely over the detection window. What the
@@ -2510,7 +2505,7 @@ pub fn alarm_line(a: &Alarm) -> String {
     // fit's own scatter under it, the gain, the step and the fraction's name —
     // so any replay stays checkable from the log alone. An honest unit
     // (σ_fit ≥ floor) prints byte-identically to before the floor existed.
-    let floor = a.gain_old.abs() * STEP_CLICK / (12.0f64).sqrt();
+    let floor = a.gain_old.abs() / (12.0f64).sqrt();
     if a.sigma_fit < floor {
         format!(
             "{base} | unit {:.3e} over the fit's {:.3e}: floor |gain| {:.5} · 1 click · 1/√12 (the quantization fraction)",
@@ -3683,7 +3678,7 @@ mod tests {
         );
         // the unit in force: the fit's scatter floored at the click grid —
         // this edge's floor binds (|gain|·1/√12 > σ_fit) and the unit says so
-        let floor = a.gain_old.abs() * STEP_CLICK / (12.0f64).sqrt();
+        let floor = a.gain_old.abs() / (12.0f64).sqrt();
         assert!(
             (a.sigma - a.sigma_fit.max(floor)).abs() < 1e-9,
             "the unit {} vs σ_fit {} floored at {}",
@@ -3942,7 +3937,7 @@ mod tests {
         // the unit is the reference window's own word, to the bit: its σ_short
         // floored at the click grid — and nothing inside the detection window
         // can move either term
-        let floor = a.gain_old.abs() * STEP_CLICK / (12.0f64).sqrt();
+        let floor = a.gain_old.abs() / (12.0f64).sqrt();
         assert!(
             (a.sigma - a.sigma_fit.max(floor)).abs() < 1e-9,
             "the unit {} vs σ_fit {} floored at {}",
@@ -5775,7 +5770,7 @@ mod tests {
             }
         }
         let a = a.expect("the flip alarms on the hair-thin edge");
-        let floor = a.gain_old.abs() * STEP_CLICK / (12.0f64).sqrt();
+        let floor = a.gain_old.abs() / (12.0f64).sqrt();
         assert!(
             a.sigma_fit * 100.0 < floor,
             "the fixture is hair-thin: σ_fit {} vs floor {floor}",
@@ -5822,7 +5817,7 @@ mod tests {
             .find(|r| r.dial_tender == tender(0) && r.dial_param == "param_0")
             .and_then(|r| r.cusum.as_ref().and_then(|c| c.last.clone()))
             .expect("the flip's detection lands");
-        let floor = a.gain_old.abs() * STEP_CLICK / (12.0f64).sqrt();
+        let floor = a.gain_old.abs() / (12.0f64).sqrt();
         assert!(
             a.sigma_fit >= floor,
             "the fixture is honest: σ_fit {} vs floor {floor}",
@@ -5884,7 +5879,7 @@ mod tests {
             "noticed within X: {}",
             a.at
         );
-        let floor = a.gain_old.abs() * STEP_CLICK / (12.0f64).sqrt();
+        let floor = a.gain_old.abs() / (12.0f64).sqrt();
         assert!(
             (a.sigma - floor).abs() <= 1e-9 * floor,
             "the detection rode the floored unit: {} vs {floor}",
