@@ -222,10 +222,10 @@ async fn handle_request(
         };
     }
 
-    // /api/wirkwit (alias /api/connectome) — proxy to godon-causal for the full graph
+    // /api/wirkwit — proxy to godon-causal for the full graph
     if path_parts.len() == 2
         && path_parts[0] == "api"
-        && (path_parts[1] == "wirkwit" || path_parts[1] == "connectome")
+        && path_parts[1] == "wirkwit"
     {
         let causal_url = format!("{}/graph", state.causal_url);
         return match state.http_client.get(&causal_url).send() {
@@ -754,12 +754,12 @@ mod wire_tests {
         // tokio-postgres inside one async handler — no unit executor
         // drives both; integration territory, see #416)
 
-        // /api/connectome: causal's answer proxied as JSON
+        // /api/wirkwit: causal's answer proxied as JSON
         let causal = FakeUpstream::start(vec![ok(r#"{"nodes": 7}"#)]);
         let s = state("http://127.0.0.1:1", "http://127.0.0.1:1", &causal.url());
         let (status, body, ctype) = futures::executor::block_on(async {
             body_text(
-                handle_request(get("/api/connectome"), s.clone())
+                handle_request(get("/api/wirkwit"), s.clone())
                     .await
                     .unwrap(),
             )
@@ -790,7 +790,7 @@ mod wire_tests {
         let s = state("http://127.0.0.1:1", "http://127.0.0.1:1", &causal.url());
         let (status, body, _) = futures::executor::block_on(async {
             body_text(
-                handle_request(get("/api/connectome"), s.clone())
+                handle_request(get("/api/wirkwit"), s.clone())
                     .await
                     .unwrap(),
             )
