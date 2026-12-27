@@ -29,7 +29,7 @@
 //!                            ambience it is true at)
 //!
 //! Candidates come from the CURVE REGISTRY (measurement first: a curve is
-//! direct evidence of influence - data over badge). The connectome is read
+//! direct evidence of influence - data over badge). The wirkwit is read
 //! only to enrich refusal detail (detected edges that were never measured).
 //! Choice policy, deterministic: fewest hops, then the tightest predicted
 //! bar, then name order.
@@ -54,7 +54,7 @@ pub const BISECTION_ITERS: usize = 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SteerPlanRequest {
-    /// Inference group whose connectome enriches refusals. Absent = the
+    /// Inference group whose wirkwit enriches refusals. Absent = the
     /// engine's default group.
     pub group_id: Option<String>,
     /// The wish's identity, minted by the controller at declaration.

@@ -1,10 +1,10 @@
 # godon-causal — Build Specification (Revised)
 
-Builds the causal connectome from interventional probe data produced by
+Builds the causal wirkwit from interventional probe data produced by
 the detection coordination protocol. Reads trial data directly from
 YugabyteDB. Runs detection (CFAR, first implementation) and response
 characterization in a single pass. Produces a transferable graph
-artifact — the connectome snapshot.
+artifact — the wirkwit snapshot.
 
 This is a specification, not a design doc. Read it, reference the
 existing code patterns, implement.
@@ -19,7 +19,7 @@ existing code patterns, implement.
    implementation — abstracted behind a trait)
 3. Characterizes each detected edge: response magnitude, recovery,
    noise model, confidence
-4. Assembles a directed coupling graph (the connectome)
+4. Assembles a directed coupling graph (the wirkwit)
 5. Exports the graph as a transferable JSON artifact
 6. Answers what-if / impact queries via composition along edges
 
@@ -48,7 +48,7 @@ Two cadences, one detection codebase:
 
 2. BATCH: `POST /build` — reads all systemtenders, all pairs, runs detection
    + characterization, assembles full graph, updates cache. Background
-   task. This produces the connectome snapshot.
+   task. This produces the wirkwit snapshot.
 
 Same `EdgeDetector` trait, same `CfarDetector`, same trial reader.
 Two entry points. No duplication.
@@ -499,7 +499,7 @@ response. This is Pearl Level 2 (intervention), not Level 1
 
 ### graph.rs
 
-The causal graph — the connectome snapshot. Nodes are systemtenders,
+The causal graph — the wirkwit snapshot. Nodes are systemtenders,
 directed edges carry characterized coupling.
 
 ```rust
@@ -654,7 +654,7 @@ graph and function composition along each path.
 
 ### artifact.rs
 
-Serialize/deserialize the CausalGraph. The artifact is the connectome
+Serialize/deserialize the CausalGraph. The artifact is the wirkwit
 snapshot — the transferable product.
 
 ```rust
@@ -792,7 +792,7 @@ enum BuildStatus {
 - GET /graph returns cached graph. If no build has completed yet,
   returns 503 with {"error": "no graph built yet", "hint": "POST /build"}.
 - GET /artifact returns the same graph as downloadable JSON — this is
-  the connectome snapshot, transferable to other systems.
+  the wirkwit snapshot, transferable to other systems.
 - Service restart loses the cache — next POST /build rebuilds from DB.
 
 **No clap dependency.** Config via env vars only (same as observer):
@@ -850,7 +850,7 @@ GET  /graph
   → 503 if no graph built yet
 
 GET  /artifact
-  → full artifact JSON (downloadable, transferable connectome snapshot)
+  → full artifact JSON (downloadable, transferable wirkwit snapshot)
 
 POST /predict
   body: {"sender_id": "abc-123", "impulse_scale": 1.0}

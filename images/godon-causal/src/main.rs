@@ -2,7 +2,7 @@ mod ambience_store;
 mod ambiences;
 mod artifact;
 mod characterizer;
-mod connectome_store;
+mod wirkwit_store;
 mod curve_store;
 mod detector;
 mod graph;
@@ -45,7 +45,7 @@ struct AppState {
     /// reference first became identifiable — remembered while it stays so, spent
     /// when it does not. Owned here; the evaluation itself stays pure.
     completions: std::sync::Mutex<live_fit::Completions>,
-    connectomes: RwLock<HashMap<String, CausalGraph>>,
+    wirkwits: RwLock<HashMap<String, CausalGraph>>,
     build_status: RwLock<BuildStatus>,
     curves: RwLock<probe_curves::CurveRegistry>,
     /// The banked neutral reading per outcome channel, keyed
@@ -111,7 +111,7 @@ enum BuildStatus {
 
 /// Boot-time archive connect with patience: Yugabyte takes minutes to
 /// accept connections after a stack comes up, and a boot that races it
-/// degrades to empty curves/anchors/connectomes for the whole process
+/// degrades to empty curves/anchors/wirkwits for the whole process
 /// life (found live, Sep 25: causal started ~11 min ahead of the DB and
 /// its boot loads never re-ran).
 async fn connect_archive_patient(
@@ -148,17 +148,17 @@ async fn connect_archive_patient(
 /// class robots 0.170.9 made retryable on its side; causal writes with
 /// its own tokio_postgres and needs the same tolerance. Three tries,
 /// growing gaps; a final failure stays a logged error for the caller.
-async fn upsert_connectome_with_retry(
+async fn upsert_wirkwit_with_retry(
     client: &tokio_postgres::Client,
     group_id: &str,
     artifact_json: &str,
 ) -> Result<(), tokio_postgres::Error> {
     let mut last: Option<tokio_postgres::Error> = None;
     for (attempt, gap_secs) in [2u64, 5, 10].into_iter().enumerate() {
-        match connectome_store::upsert_connectome(client, group_id, artifact_json).await {
+        match wirkwit_store::upsert_wirkwit(client, group_id, artifact_json).await {
             Ok(()) => return Ok(()),
             Err(e) => {
-                log::warn!("connectome persist attempt {}/3 failed: {}", attempt + 1, e);
+                log::warn!("wirkwit persist attempt {}/3 failed: {}", attempt + 1, e);
                 last = Some(e);
                 tokio::time::sleep(std::time::Duration::from_secs(gap_secs)).await;
             }
@@ -300,7 +300,7 @@ impl AppState {
     fn new(reader: TrialReader) -> Self {
         Self {
             reader,
-            connectomes: RwLock::new(HashMap::new()),
+            wirkwits: RwLock::new(HashMap::new()),
             build_status: RwLock::new(BuildStatus::default()),
             curves: RwLock::new(probe_curves::CurveRegistry::new()),
             ambiences: ambiences::AmbienceRegistry::new(),
@@ -412,15 +412,15 @@ impl AppState {
 
     /// The map this engine currently serves (the default group).
     async fn current_graph(&self) -> Option<CausalGraph> {
-        self.connectomes
+        self.wirkwits
             .read()
             .await
-            .get(connectome_store::DEFAULT_GROUP)
+            .get(wirkwit_store::DEFAULT_GROUP)
             .cloned()
     }
 
-    async fn set_connectome(&self, group: &str, graph: CausalGraph) {
-        self.connectomes
+    async fn set_wirkwit(&self, group: &str, graph: CausalGraph) {
+        self.wirkwits
             .write()
             .await
             .insert(group.to_string(), graph);
@@ -475,7 +475,7 @@ async fn get_stream(
 ) -> Json<serde_json::Value> {
     let group = params
         .group
-        .unwrap_or_else(|| connectome_store::DEFAULT_GROUP.to_string());
+        .unwrap_or_else(|| wirkwit_store::DEFAULT_GROUP.to_string());
     let stream = state.stream.read().await;
     match stream.get(&(group.clone(), tender_id.clone())) {
         None => Json(serde_json::json!({ "tender": tender_id, "group": group, "count": 0 })),
@@ -547,7 +547,7 @@ async fn get_fit(
     }
     let group = params
         .group
-        .unwrap_or_else(|| connectome_store::DEFAULT_GROUP.to_string());
+        .unwrap_or_else(|| wirkwit_store::DEFAULT_GROUP.to_string());
     let mut v = {
         let stream = state.stream.read().await;
         live_fit::view_with_alarms(
@@ -685,23 +685,23 @@ async fn build(
                 let artifact_json =
                     serde_json::to_string(&graph).unwrap_or_else(|_| "null".to_string());
                 state_clone
-                    .set_connectome(connectome_store::DEFAULT_GROUP, graph)
+                    .set_wirkwit(wirkwit_store::DEFAULT_GROUP, graph)
                     .await;
                 // Durability: the built map is persisted for boot restore.
                 match state_clone.reader.connect_archive().await {
                     Ok(client) => {
-                        if let Err(e) = upsert_connectome_with_retry(
+                        if let Err(e) = upsert_wirkwit_with_retry(
                             &client,
-                            connectome_store::DEFAULT_GROUP,
+                            wirkwit_store::DEFAULT_GROUP,
                             &artifact_json,
                         )
                         .await
                         {
-                            log::error!("connectome persist failed: {}", e);
+                            log::error!("wirkwit persist failed: {}", e);
                         }
                     }
                     Err(e) => {
-                        log::error!("connectome persist skipped, archive DB unreachable: {}", e)
+                        log::error!("wirkwit persist skipped, archive DB unreachable: {}", e)
                     }
                 }
                 *state_clone.build_status.write().await = BuildStatus::Done {
@@ -808,14 +808,14 @@ async fn get_artifact(State(state): State<Arc<AppState>>) -> Result<String, (Sta
 
 // The artifact is a portable object: build derives it, upload
 // reinstates it, the archive DB keeps it alive across restarts.
-// One connectome per inference group; "default" is what the legacy
+// One wirkwit per inference group; "default" is what the legacy
 // routes serve.
-async fn store_connectome(
+async fn store_wirkwit(
     state: Arc<AppState>,
     group: String,
     value: serde_json::Value,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    if !connectome_store::valid_group(&group) {
+    if !wirkwit_store::valid_group(&group) {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -844,22 +844,22 @@ async fn store_connectome(
     })?;
     match state.reader.connect_archive().await {
         Ok(client) => {
-            if let Err(e) = upsert_connectome_with_retry(&client, &group, &artifact_json).await {
-                log::error!("connectome persist failed for '{}': {}", group, e);
+            if let Err(e) = upsert_wirkwit_with_retry(&client, &group, &artifact_json).await {
+                log::error!("wirkwit persist failed for '{}': {}", group, e);
             }
         }
         Err(e) => {
             log::error!(
-                "connectome persist skipped for '{}', archive DB unreachable: {}",
+                "wirkwit persist skipped for '{}', archive DB unreachable: {}",
                 group,
                 e
             );
         }
     }
 
-    state.connectomes.write().await.insert(group.clone(), graph);
+    state.wirkwits.write().await.insert(group.clone(), graph);
     info!(
-        "connectome '{}' loaded: {} nodes, {} edges",
+        "wirkwit '{}' loaded: {} nodes, {} edges",
         group, nodes, edges
     );
     Ok(Json(serde_json::json!({
@@ -874,7 +874,7 @@ async fn upload_artifact(
     State(state): State<Arc<AppState>>,
     Json(value): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    store_connectome(state, connectome_store::DEFAULT_GROUP.to_string(), value).await
+    store_wirkwit(state, wirkwit_store::DEFAULT_GROUP.to_string(), value).await
 }
 
 async fn upload_artifact_group(
@@ -882,19 +882,19 @@ async fn upload_artifact_group(
     Path(group): Path<String>,
     Json(value): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    store_connectome(state, group, value).await
+    store_wirkwit(state, group, value).await
 }
 
 async fn get_graph_group(
     State(state): State<Arc<AppState>>,
     Path(group): Path<String>,
 ) -> Result<Json<CausalGraph>, (StatusCode, Json<serde_json::Value>)> {
-    match state.connectomes.read().await.get(&group).cloned() {
+    match state.wirkwits.read().await.get(&group).cloned() {
         Some(graph) => Ok(Json(graph)),
         None => Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
-                "error": format!("no connectome stored for group '{}'", group),
+                "error": format!("no wirkwit stored for group '{}'", group),
                 "hint": "POST /artifact/{group} to load one, or POST /build to derive it",
             })),
         )),
@@ -905,13 +905,13 @@ async fn get_artifact_group(
     State(state): State<Arc<AppState>>,
     Path(group): Path<String>,
 ) -> Result<String, (StatusCode, String)> {
-    let guard = state.connectomes.read().await;
+    let guard = state.wirkwits.read().await;
     match guard.get(&group) {
         Some(graph) => artifact::export_artifact(graph)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
         None => Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("no connectome stored for group '{}'", group),
+            format!("no wirkwit stored for group '{}'", group),
         )),
     }
 }
@@ -1143,8 +1143,8 @@ async fn steer_plan(
     let group = req
         .group_id
         .clone()
-        .unwrap_or_else(|| connectome_store::DEFAULT_GROUP.to_string());
-    let graph = state.connectomes.read().await.get(&group).cloned();
+        .unwrap_or_else(|| wirkwit_store::DEFAULT_GROUP.to_string());
+    let graph = state.wirkwits.read().await.get(&group).cloned();
 
     // The wish band is absolute (what the outcome shows); the curves
     // speak in movements from the banked neutral. Resolve the outcome,
@@ -2344,8 +2344,8 @@ async fn steer_plan_get(
         .get("group_id")
         .and_then(|g| g.as_str())
         .map(str::to_string)
-        .unwrap_or_else(|| connectome_store::DEFAULT_GROUP.to_string());
-    let graph = state.connectomes.read().await.get(&group).cloned();
+        .unwrap_or_else(|| wirkwit_store::DEFAULT_GROUP.to_string());
+    let graph = state.wirkwits.read().await.get(&group).cloned();
     let terms_req: planner::SteerPlanRequest =
         serde_json::from_value(row.terms.clone()).map_err(|e| {
             (
@@ -2459,7 +2459,7 @@ async fn steer_plan_get(
                 {
                     let _ = wish_book::bank_outcome_wander(
                         &client,
-                        connectome_store::DEFAULT_GROUP,
+                        wirkwit_store::DEFAULT_GROUP,
                         &receiver,
                         &channel,
                         median_p95,
@@ -4371,7 +4371,7 @@ async fn ambience_duty(
 ) -> Json<serde_json::Value> {
     let group = params
         .group
-        .unwrap_or_else(|| connectome_store::DEFAULT_GROUP.to_string());
+        .unwrap_or_else(|| wirkwit_store::DEFAULT_GROUP.to_string());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -4703,7 +4703,7 @@ async fn main() {
             Ok(client) => client,
             Err(e) => {
                 log::error!(
-                    "archive DB unavailable at startup, curves/anchors/connectomes start empty: {}",
+                    "archive DB unavailable at startup, curves/anchors/wirkwits start empty: {}",
                     e
                 );
                 return;
@@ -4800,18 +4800,18 @@ async fn main() {
             }
             Err(e) => log::error!("outcome wander load failed: {}", e),
         }
-        // Restart recovery: connectomes are durable per inference group.
-        if let Err(e) = connectome_store::ensure_connectomes_table(&client).await {
-            log::error!("connectomes table setup failed: {}", e);
+        // Restart recovery: wirkwits are durable per inference group.
+        if let Err(e) = wirkwit_store::ensure_wirkwits_table(&client).await {
+            log::error!("wirkwits table setup failed: {}", e);
         }
-        match connectome_store::load_connectomes(&client).await {
+        match wirkwit_store::load_wirkwits(&client).await {
             Ok(pairs) => {
                 let count = pairs.len();
                 let map: HashMap<String, CausalGraph> = pairs.into_iter().collect();
-                *boot_state.connectomes.write().await = map;
-                info!("restored {} connectome(s) from the archive", count);
+                *boot_state.wirkwits.write().await = map;
+                info!("restored {} wirkwit(s) from the archive", count);
             }
-            Err(e) => log::error!("connectome restore failed: {}", e),
+            Err(e) => log::error!("wirkwit restore failed: {}", e),
         }
     });
 
@@ -4827,7 +4827,7 @@ async fn main() {
         // Cached graph endpoints
         .route("/graph", get(get_graph))
         .route("/artifact", get(get_artifact).post(upload_artifact))
-        // Per-group connectomes: durable, keyed by inference group
+        // Per-group wirkwits: durable, keyed by inference group
         .route("/graph/{group}", get(get_graph_group))
         .route(
             "/artifact/{group}",
