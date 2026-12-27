@@ -5955,6 +5955,97 @@ mod tests {
     }
 
     #[test]
+    fn the_three_derived_levels_stand_above_the_floor() {
+        // The floor bounds the alarm's yardstick only. The trip level, the
+        // murmur's floor and ceiling, and the completion threshold keep their
+        // own derivations, read from the fit — never from the floored unit.
+        let w = Wants::default();
+        let (full, _) = fly_flipped(2.0, 456.0, 420.0);
+        let stream = until(&full, 450.0);
+
+        // the trip level: the ARL0 derivation from the room's own measured
+        // rate — σ-free, exact, the relationship count straight off the params
+        let ga = alarm_group(&stream, "g", &tender(N - 1), None, &w, 1.0).expect("rows");
+        let p = ga.params.expect("params");
+        let want_h = h_for_arl0(
+            p.k,
+            2.0 * (p.relationships as f64 / w.false_alarms_per_hour) * 3600.0 * p.rate_eff,
+        );
+        assert!(p.relationships == 30, "{} relationships", p.relationships);
+        assert!((p.h - want_h).abs() < 1e-9, "h {} vs {want_h}", p.h);
+        let c = cusum_of(&ga, &tender(0));
+        assert_eq!(c.h, p.h, "the CUSUM reads the same trip level");
+        assert_eq!(c.k, p.k);
+
+        // the murmur's floor and ceiling: the fit's σ, not the floored unit
+        let read = alarms_for_dial_read(&stream, "g", &tender(0), "param_0", &w, 1.0);
+        assert!(read.murmur.refusal.is_none(), "{:?}", read.murmur.refusal);
+        let mut floor = f64::NEG_INFINITY;
+        let mut ceiling = f64::INFINITY;
+        for (_, gain, sigma, _rate_eff, floor_r) in murmur_oracle(&stream, &w, 1.0) {
+            floor = floor.max(floor_r);
+            ceiling = ceiling.min(sigma / gain.abs());
+        }
+        assert!(
+            (read.murmur.floor.expect("floor") - floor).abs() < 1e-9,
+            "{} vs {floor}",
+            read.murmur.floor.unwrap()
+        );
+        assert!(
+            (read.murmur.ceiling.expect("ceiling") - ceiling).abs() < 1e-9,
+            "{} vs {ceiling}",
+            read.murmur.ceiling.unwrap()
+        );
+
+        // the completion threshold: every relationship's decision is the fit's
+        // own bars against k·√n/2 — the floor appears in neither term. A
+        // bars-shrinking leak under ~3× survives this fixture's margins (the
+        // strongest counted edge sits 3.0× over its line); the murmur level
+        // above carries the sharper bite (a floored σ fails it outright).
+        for l in 1..N {
+            let listener = tender(l);
+            let ga = alarm_group(&stream, "g", &listener, None, &w, 1.0).expect("rows");
+            let (_, ref_end) = ga.reference;
+            let gf = fit_group_at(&stream, "g", &listener, &w, 1.0, Some(ref_end))
+                .expect("the reference fit");
+            for f in &gf.fits {
+                if f.error.is_some() {
+                    continue;
+                }
+                let needed = p.k * (f.n as f64).sqrt() / 2.0;
+                let samples_ok =
+                    (f.n as f64) >= (w.min_samples_per_column as f64) * (f.p as f64).max(1.0);
+                for r in &f.relationships {
+                    if r.own {
+                        continue;
+                    }
+                    let bars = if r.bar.is_finite() && r.bar > 0.0 {
+                        r.gain.abs() / r.bar
+                    } else if r.bar == 0.0 && r.gain != 0.0 {
+                        f64::INFINITY
+                    } else {
+                        0.0
+                    };
+                    let expected = bars >= needed && samples_ok;
+                    let state = ga
+                        .fits
+                        .iter()
+                        .flat_map(|af| &af.relationships)
+                        .find(|ar| ar.dial_tender == r.dial_tender && ar.dial_param == r.dial_param)
+                        .expect("the relationship is in the alarm's read");
+                    assert_eq!(
+                        state.cusum.is_some(),
+                        expected,
+                        "{} <- {}: bars {bars:.2} against needed {needed:.2}",
+                        r.dial_tender,
+                        listener
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_fit_view_publishes_identifiable_and_complete_at() {
         // The fit door's rows carry the completion rule's word and the
         // never-state's null — a client reads the rule without re-running
