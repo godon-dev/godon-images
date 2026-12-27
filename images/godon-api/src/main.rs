@@ -50,7 +50,7 @@ async fn main() {
         .route("/wishes/{id}/close", post(handlers::close_wish))
         .route("/wishes/{id}/update", post(handlers::update_wish))
         .route("/wishes/{id}", delete(handlers::delete_wish))
-        // the map's own door; the /connectome routes below are its aliases
+        // the map's own door
         .route("/wirkwit", get(handlers::get_wirkwit))
         .route("/wirkwit/artifact", get(handlers::get_wirkwit_artifact))
         .route("/wirkwit/curves", get(handlers::get_wirkwit_curves))
@@ -65,22 +65,6 @@ async fn main() {
         )
         .route(
             "/wirkwit/causes/{systemtender_id}",
-            get(handlers::wirkwit_causes),
-        )
-        .route("/connectome", get(handlers::get_wirkwit))
-        .route("/connectome/artifact", get(handlers::get_wirkwit_artifact))
-        .route("/connectome/curves", get(handlers::get_wirkwit_curves))
-        .route("/connectome/predict", post(handlers::wirkwit_predict))
-        .route(
-            "/connectome/predict/multihop",
-            post(handlers::wirkwit_predict_multihop),
-        )
-        .route(
-            "/connectome/impact/{systemtender_id}",
-            get(handlers::wirkwit_impact),
-        )
-        .route(
-            "/connectome/causes/{systemtender_id}",
             get(handlers::wirkwit_causes),
         )
         .route("/positions", get(handlers::get_positions))

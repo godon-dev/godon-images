@@ -1,6 +1,6 @@
 //! Relay client for the causal service (the map's calculator).
 //!
-//! READS ONLY: this client exposes the map's answers - connectome,
+//! READS ONLY: this client exposes the map's answers - wirkwit,
 //! curves, artifact, predictions, impact, causes. It never mutates the
 //! map: /build and curve deletion have no door through the control API.
 //! The api relays, never computes.
