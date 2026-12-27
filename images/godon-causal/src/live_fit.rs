@@ -5964,13 +5964,14 @@ mod tests {
         let stream = until(&full, 450.0);
 
         // the trip level: the ARL0 derivation from the room's own measured
-        // rate — σ-free, exact
+        // rate — σ-free, exact, the relationship count straight off the params
         let ga = alarm_group(&stream, "g", &tender(N - 1), None, &w, 1.0).expect("rows");
         let p = ga.params.expect("params");
         let want_h = h_for_arl0(
             p.k,
-            2.0 * (30.0 / w.false_alarms_per_hour) * 3600.0 * p.rate_eff,
+            2.0 * (p.relationships as f64 / w.false_alarms_per_hour) * 3600.0 * p.rate_eff,
         );
+        assert!(p.relationships == 30, "{} relationships", p.relationships);
         assert!((p.h - want_h).abs() < 1e-9, "h {} vs {want_h}", p.h);
         let c = cusum_of(&ga, &tender(0));
         assert_eq!(c.h, p.h, "the CUSUM reads the same trip level");
@@ -5997,7 +5998,10 @@ mod tests {
         );
 
         // the completion threshold: every relationship's decision is the fit's
-        // own bars against k·√n/2 — the floor appears in neither term
+        // own bars against k·√n/2 — the floor appears in neither term. A
+        // bars-shrinking leak under ~3× survives this fixture's margins (the
+        // strongest counted edge sits 3.0× over its line); the murmur level
+        // above carries the sharper bite (a floored σ fails it outright).
         for l in 1..N {
             let listener = tender(l);
             let ga = alarm_group(&stream, "g", &listener, None, &w, 1.0).expect("rows");
