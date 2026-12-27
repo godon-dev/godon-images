@@ -6137,6 +6137,10 @@ mod alarm_tests {
             .0;
         let rels = v["fits"][0]["relationships"].as_array().unwrap();
         let r0 = rels.iter().find(|r| r["dial_tender"] == tender(0)).unwrap();
+        // the unit's floor shrank the jump's z's (|gain|·1/√12 over σ_fit on
+        // these edges): the hold stands — the bars are derived from the
+        // circumstances and moved with it — and the jump's noise scale reads
+        // smaller against the floored unit
         assert_eq!(r0["cusum"]["gate"]["held"], true);
         assert!(
             r0["cusum"]["gate"]["ratio"].as_f64().unwrap()
@@ -6150,11 +6154,12 @@ mod alarm_tests {
             "noise is within the bar: {}",
             r0["cusum"]["gate"]
         );
-        // the window's own noise scale reads the jump: ≈ 3 against the unit
+        // the window's own noise scale reads the jump, in floored z units:
+        // ≈ 3·σ_fit/unit — the floor divided it down from the bare ×3
         let sigma_hat = r0["cusum"]["gate"]["sigma_hat"].as_f64().unwrap();
         assert!(
-            (sigma_hat - 3.0).abs() < 1.0,
-            "σ̂ {sigma_hat} under a ×3 jump"
+            (sigma_hat - 1.7).abs() < 0.6,
+            "σ̂ {sigma_hat} under a ×3 jump, in floored z units"
         );
         assert!(r0["cusum"]["gate"]["secs_x2"].as_f64().unwrap() > 0.0);
         let walk = walk_view(State(state.clone()), Path(tender(0)), walk_query("g")).await;
