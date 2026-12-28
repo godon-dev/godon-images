@@ -4036,7 +4036,7 @@ mod tests {
             read.attributed
         );
         assert!(read.crossings.len() == 1, "{:?}", read.crossings);
-        let latch = AlarmLatch::new();
+        let mut latch = AlarmLatch::new();
         let hold = hold_secs(&w);
         let fresh = latch.observe(read.crossings.clone(), hold, 470.0);
         assert_eq!(fresh.len(), 1, "the alarm speaks");
