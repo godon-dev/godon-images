@@ -4541,6 +4541,16 @@ async fn walk_view(
     for a in &fresh {
         info!("{}", live_fit::alarm_line(a));
     }
+    // the tender's own doing (the known taps, 12-28): spoken once on its own
+    // line, never counted against the budget, never answered with an aimed pass
+    let owned = state
+        .alarms
+        .write()
+        .await
+        .observe_attributed(found.attributed, hold, now);
+    for a in &owned {
+        info!("{}", live_fit::attribution_line(a));
+    }
     let active =
         state
             .alarms
