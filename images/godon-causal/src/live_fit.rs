@@ -1001,6 +1001,33 @@ impl From<stream_fit::Drift> for Direction {
     }
 }
 
+/// One tap the dial's own rows show: the instant the held value changed, and
+/// what it changed from and to. The fit's input column IS these rows — no new
+/// sensor, no new plumbing.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct TapStep {
+    pub t: f64,
+    pub from: f64,
+    pub to: f64,
+}
+
+/// The attribution record (the known taps, ruled 2026-12-28): the trip the
+/// delayed-column re-run explains away. Carried on the Alarm; the latch never
+/// counts an attributed episode against the budget and never answers it with an
+/// aimed pass.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Attribution {
+    /// The pair's propagation lag the re-run shifted by, in seconds — derived
+    /// from the two columns the evaluation already holds (the best-aligning
+    /// shift, capped by W), never a picked window.
+    pub lag: f64,
+    /// The re-run's own run-mean shift (σ): the drift the delayed model still
+    /// carries. Within the CUSUM's allowance k on an attributed trip.
+    pub rerun_dz: f64,
+    /// The taps on the manifest, from the dial's own rows.
+    pub steps: Vec<TapStep>,
+}
+
 /// What one relationship's alarm says at one evaluation.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Alarm {
@@ -1050,6 +1077,11 @@ pub struct Alarm {
     pub crossings: usize,
     /// The engine's wall clock when the latch first held this episode.
     pub latched_at: f64,
+    /// The attribution when the trip was the tender's own doing (the known taps,
+    /// the delayed-column re-run): `None` on a counted alarm. The view carries it
+    /// so a replay reads the whole decision from the log alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attributed: Option<Attribution>,
 }
 
 /// The CUSUM's state of one relationship at one evaluation.
@@ -1825,6 +1857,45 @@ pub fn alarm_group_with(
                 } else {
                     f64::NAN
                 };
+                // THE ATTRIBUTION (the known taps, ruled 2026-12-28): the room
+                // answers the dial late — re-running the identical scoring with
+                // the dial's column shifted by the pair's own derived lag
+                // separates the lag transient (the tender's own doing: the
+                // re-run's drift falls within the allowance k) from a change of
+                // the plant (the re-run still carries it: the alarm stands).
+                // Fail-safe: no re-run, no manifest tap, or a re-run over the
+                // allowance is the alarm exactly as before.
+                let since_instant = fed[since_idx].0;
+                let owned = stream
+                    .get(&(group.to_string(), rel.dial_tender.clone()))
+                    .and_then(|dial_buf| {
+                        let lag = pair_lag(
+                            dial_buf,
+                            &rel.dial_param,
+                            &det_at,
+                            &scored,
+                            &y,
+                            wants.max_window_secs,
+                        );
+                        let stamps: Vec<f64> = det_at.iter().map(|t| t - lag).collect();
+                        let delayed = column_values(dial_buf.iter(), &rel.dial_param, &stamps);
+                        let rerun_dz = rerun_trip(
+                            &scored, &det_at, &y, &others, &columns, &delayed, gain_old, unit, k, h,
+                        )?;
+                        // the manifest: the taps whose transients the run's own
+                        // mean carries, straight from the dial's rows
+                        let steps = taps_between(
+                            dial_buf.iter(),
+                            &rel.dial_param,
+                            since_instant - lag,
+                            det_at[det_at.len() - 1],
+                        );
+                        (rerun_dz.abs() <= k && !steps.is_empty()).then_some(Attribution {
+                            lag,
+                            rerun_dz,
+                            steps,
+                        })
+                    });
                 Alarm {
                     group: group.to_string(),
                     listener: listener.to_string(),
@@ -1848,6 +1919,7 @@ pub fn alarm_group_with(
                     skipped,
                     crossings,
                     latched_at: 0.0,
+                    attributed: owned,
                 }
             });
             // the truth alarm releases the hold (ruled 12-26): the CUSUM
@@ -2083,6 +2155,247 @@ pub fn alarms_for_dial(
     alarms_for_dial_read(stream, group, dial_tender, dial_param, wants, k).crossings
 }
 
+/// The dial's taps the rows show between `lo` and `hi`: every instant the held
+/// value changed, from the rows in order (the buffer keeps them in time order).
+fn taps_between<'a>(
+    rows: impl IntoIterator<Item = &'a StreamRow>,
+    param: &str,
+    lo: f64,
+    hi: f64,
+) -> Vec<TapStep> {
+    let mut out = Vec::new();
+    let mut last: Option<f64> = None;
+    for r in rows {
+        let Some(v) = r.dials.get(param).copied().filter(|v| v.is_finite()) else {
+            continue;
+        };
+        if let Some(prev) = last {
+            if prev != v && r.t >= lo && r.t <= hi {
+                out.push(TapStep {
+                    t: r.t,
+                    from: prev,
+                    to: v,
+                });
+            }
+        }
+        last = Some(v);
+    }
+    out
+}
+
+/// |Pearson| between the dial's step-held column (read at every stamp − `tau`)
+/// and the listener's readings over the scored rows. `NaN` when a side has no
+/// spread — no alignment to speak of.
+fn lag_correlation(
+    dial: &TenderBuffer<StreamRow>,
+    param: &str,
+    det_at: &[f64],
+    scored: &[usize],
+    y: &[Option<f64>],
+    tau: f64,
+) -> f64 {
+    if tau <= 0.0 {
+        return f64::NAN;
+    }
+    let stamps: Vec<f64> = det_at.iter().map(|t| t - tau).collect();
+    let vals = column_values(dial.iter(), param, &stamps);
+    if vals.len() != det_at.len() {
+        return f64::NAN;
+    }
+    let (mut sx, mut sy, mut n) = (0.0f64, 0.0f64, 0usize);
+    for &i in scored {
+        let Some(v) = vals.get(i).copied() else {
+            return f64::NAN;
+        };
+        let Some(yy) = y.get(i).copied().flatten() else {
+            return f64::NAN;
+        };
+        sx += v;
+        sy += yy;
+        n += 1;
+    }
+    if n < 3 {
+        return f64::NAN;
+    }
+    let (mx, my) = (sx / n as f64, sy / n as f64);
+    let (mut sxy, mut sxx, mut syy) = (0.0f64, 0.0f64, 0.0f64);
+    for &i in scored {
+        let dv = vals[i] - mx;
+        let dy = y[i].unwrap() - my;
+        sxy += dv * dy;
+        sxx += dv * dv;
+        syy += dy * dy;
+    }
+    if !(sxx > 0.0 && syy > 0.0) {
+        return f64::NAN;
+    }
+    sxy / (sxx * syy).sqrt()
+}
+
+/// The pair's propagation lag, derived from the two columns the evaluation
+/// already holds: the shift ≤ `cap` that best aligns the dial's column with the
+/// listener's readings over the scored rows — |Pearson| argmax over the
+/// detection rows' own time offsets, refined on a grid of the rows' own median
+/// gap (the data's clock; never a picked step), ties → the smallest lag. 0.0
+/// when nothing aligns — a re-run at 0.0 is the original pass, which never
+/// attributes.
+fn pair_lag(
+    dial: &TenderBuffer<StreamRow>,
+    param: &str,
+    det_at: &[f64],
+    scored: &[usize],
+    y: &[Option<f64>],
+    cap: f64,
+) -> f64 {
+    let Some(&first) = scored.first() else {
+        return 0.0;
+    };
+    let Some(&t0) = det_at.get(first) else {
+        return 0.0;
+    };
+    let mut coarse: Vec<f64> = scored
+        .iter()
+        .filter_map(|&i| {
+            let tau = det_at.get(i)? - t0;
+            (tau > 0.0 && tau <= cap).then_some(tau)
+        })
+        .collect();
+    coarse.sort_by(f64::total_cmp);
+    coarse.dedup_by(|a, b| *a - *b < 1e-9);
+    let (mut best_tau, mut best_r) = (0.0f64, 0.0f64);
+    for tau in &coarse {
+        let r = lag_correlation(dial, param, det_at, scored, y, *tau);
+        if r.is_finite() && r.abs() > best_r {
+            best_tau = *tau;
+            best_r = r.abs();
+        }
+    }
+    if best_r <= 0.0 {
+        return 0.0;
+    }
+    let mut gaps: Vec<f64> = det_at
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|g| *g > 0.0 && g.is_finite())
+        .collect();
+    gaps.sort_by(f64::total_cmp);
+    let gap = if gaps.is_empty() {
+        1.0
+    } else {
+        gaps[gaps.len() / 2]
+    };
+    let fine = (gap / 8.0).max(1e-4);
+    let mut tau = (best_tau - gap).max(fine);
+    while tau <= best_tau + gap {
+        let r = lag_correlation(dial, param, det_at, scored, y, tau);
+        if r.is_finite() && r.abs() > best_r {
+            best_tau = tau;
+            best_r = r.abs();
+        }
+        tau += fine;
+    }
+    best_tau
+}
+
+/// One re-run scoring pass: the identical arithmetic (the dial's fit on the
+/// others, the partial fit, the weighted CUSUM feed) with the blamed dial's
+/// column replaced by `dial_values` — the delayed column — and a fresh CUSUM.
+/// Returns the re-run's run-mean shift (σ): allowance-scale means the lag
+/// transient carried the trip; over the allowance means something the taps do
+/// not explain still stands. `None` → cannot re-run: never attribute.
+#[allow(clippy::too_many_arguments)] // the pass is the live loop's own inputs, one for one
+fn rerun_trip(
+    scored: &[usize],
+    det_at: &[f64],
+    y: &[Option<f64>],
+    others: &[usize],
+    columns: &[Option<Moving>],
+    dial_values: &[f64],
+    gain_old: f64,
+    unit: f64,
+    k: f64,
+    h: f64,
+) -> Option<f64> {
+    let x_col: Vec<f64> = scored
+        .iter()
+        .map(|&i| dial_values.get(i).copied())
+        .collect::<Option<Vec<f64>>>()?;
+    let x_rows: Vec<Vec<f64>> = scored
+        .iter()
+        .map(|&i| {
+            others
+                .iter()
+                .map(|&j| columns[j].as_ref().unwrap().values[i])
+                .collect()
+        })
+        .collect();
+    let x_tilde: Vec<f64> = if others.is_empty() {
+        let n = x_col.len() as f64;
+        let mu = x_col.iter().sum::<f64>() / n;
+        x_col.iter().map(|v| v - mu).collect()
+    } else {
+        stream_fit::fit(&x_rows, &x_col).ok()?.residual
+    };
+    let excitation_sq = if x_tilde.is_empty() {
+        0.0
+    } else {
+        x_tilde.iter().map(|v| v * v).sum::<f64>() / x_tilde.len() as f64
+    };
+    // the delayed column that stops moving apart from the others carries no
+    // evidence of its own: the re-run cannot trip, and that is the honest read
+    if !excitation_sq.is_finite() || excitation_sq <= 0.0 {
+        return Some(0.0);
+    }
+    let sqrt_s = excitation_sq.sqrt();
+    let rows: Vec<Vec<f64>> = scored
+        .iter()
+        .map(|&i| {
+            others
+                .iter()
+                .map(|&j| columns[j].as_ref().unwrap().values[i])
+                .collect()
+        })
+        .collect();
+    let y_prime: Vec<f64> = scored
+        .iter()
+        .map(|&i| {
+            let d = dial_values.get(i).copied()?;
+            Some(y[i].unwrap() - gain_old * d)
+        })
+        .collect::<Option<Vec<f64>>>()?;
+    let partial = stream_fit::fit(&rows, &y_prime).ok()?;
+    let mut cusum = stream_fit::Cusum::new(k, h);
+    let mut fed: Vec<(f64, f64)> = Vec::new();
+    let (mut run_pos, mut run_neg) = (0usize, 0usize);
+    let mut first_since: Option<usize> = None;
+    for (si, &i) in scored.iter().enumerate() {
+        let xt = x_tilde[si];
+        let res = partial.residual[si];
+        let z = xt * res / (unit * sqrt_s);
+        let w = xt * xt / excitation_sq;
+        let (sp, sn) = cusum.sums();
+        if sp == 0.0 {
+            run_pos = fed.len();
+        }
+        if sn == 0.0 {
+            run_neg = fed.len();
+        }
+        fed.push((det_at.get(i).copied()?, z));
+        if let Some(drift) = cusum.update_weighted(z, w) {
+            let since = if matches!(drift, stream_fit::Drift::Up) {
+                run_pos
+            } else {
+                run_neg
+            };
+            first_since.get_or_insert(since);
+        }
+    }
+    let since_idx = first_since.unwrap_or(0);
+    let run = &fed[since_idx..];
+    let n = run.len().max(1) as f64;
+    Some(run.iter().map(|s| s.1).sum::<f64>() / n)
+}
+
 /// The murmur's derived ripple for one dial — what the dial's page publishes.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Murmur {
@@ -2213,6 +2526,9 @@ pub fn page_idle_pause(own: Option<f64>, others: impl IntoIterator<Item = f64>) 
 pub struct DialAlarmRead {
     /// The crossings on this dial, as before.
     pub crossings: Vec<Alarm>,
+    /// The trips the attribution carried — the tender's own doing. They never
+    /// latch as alarms; the caller speaks them once on their own line.
+    pub attributed: Vec<Alarm>,
     /// The derived ripple for this dial, from the same reference fits.
     pub murmur: Murmur,
     /// The page tender's own idle pause — its rows feed its own fit, so its own
@@ -2268,6 +2584,7 @@ pub fn alarms_for_dial_read_with(
     listeners.sort();
     let mut found: Vec<Alarm> = Vec::new();
     let mut inputs: Vec<MurmurInput> = Vec::new();
+    let mut owned: Vec<Alarm> = Vec::new();
     // the group's slowest pause — the fallback for a tender whose own evaluation
     // yields nothing yet (a late joiner, a restarted one)
     let mut others: Vec<f64> = Vec::new();
@@ -2275,11 +2592,18 @@ pub fn alarms_for_dial_read_with(
         let Some(ga) = alarm_group_with(stream, group, l, None, wants, k, completions) else {
             continue;
         };
-        found.extend(
-            crossings(&ga)
-                .into_iter()
-                .filter(|a| a.dial_tender == dial_tender && a.dial_param == dial_param),
-        );
+        for a in crossings(&ga)
+            .into_iter()
+            .filter(|a| a.dial_tender == dial_tender && a.dial_param == dial_param)
+        {
+            // the tender's own doing is not a crossing: it never counts, never
+            // aims — the caller speaks it once on its own line
+            if a.attributed.is_some() {
+                owned.push(a);
+            } else {
+                found.push(a);
+            }
+        }
         if let Some(p) = ga.params.as_ref().and_then(|p| p.idle_pause_secs) {
             others.push(p);
         }
@@ -2306,6 +2630,7 @@ pub fn alarms_for_dial_read_with(
         .and_then(|p| p.idle_pause_secs);
     DialAlarmRead {
         crossings: found,
+        attributed: owned,
         murmur: murmur_of(&inputs, wants, k),
         idle_pause_secs: page_idle_pause(own, others),
     }
@@ -2518,6 +2843,33 @@ pub fn alarm_line(a: &Alarm) -> String {
     }
 }
 
+/// `ATTRIBUTED: {listener}/{reading} <- {dial}/{param} moved {Δz}σ — the
+/// tender's own doing: the re-run at lag {τ}s reads {Δz'}σ; taps [t from→to,
+/// ...]; not counted, no aimed pass.` The replay's whole decision on one line,
+/// the floor suffix's standard.
+pub fn attribution_line(a: &Alarm) -> String {
+    let Some(att) = &a.attributed else {
+        return alarm_line(a);
+    };
+    let steps = att
+        .steps
+        .iter()
+        .map(|s| format!("{:.1}s {:.4}→{:.4}", s.t, s.from, s.to))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "ATTRIBUTED: {}/{} <- {}/{} moved {:+.2}sigma — the tender's own doing: the re-run at lag {:.1}s reads {:+.2}sigma; taps [{}]; not counted, no aimed pass",
+        a.listener,
+        a.reading,
+        a.dial_tender,
+        a.dial_param,
+        a.dz,
+        att.lag,
+        att.rerun_dz,
+        steps
+    )
+}
+
 /// The aimed levels for the walk view of the dial's tender: the rest and the loudest
 /// level the caller knows (the held value and the walked levels), else the alarm's
 /// own center and excursion; `[rest − a, rest, rest + a]`, empty when no amplitude is
@@ -2677,11 +3029,36 @@ impl AlarmLatch {
     /// the evaluation's sharper numbers (the run grows while the change is in view).
     /// What the hold released is dropped here.
     pub fn observe(&mut self, found: Vec<Alarm>, hold: f64, now: f64) -> Vec<Alarm> {
+        self.latch(found, hold, now, false)
+    }
+
+    /// Latch the attributed trips the same way — they speak once, on their own
+    /// line, and are never counted: `active_for_*` skips them. The fail-safe's
+    /// asymmetry lives here: an episode that already spoke as an alarm never
+    /// turns attributed afterwards, and an attributed episode a later read
+    /// cannot explain escalates to the alarm it always might have been.
+    pub fn observe_attributed(&mut self, found: Vec<Alarm>, hold: f64, now: f64) -> Vec<Alarm> {
+        self.latch(found, hold, now, true)
+    }
+
+    fn latch(&mut self, found: Vec<Alarm>, hold: f64, now: f64, attributed: bool) -> Vec<Alarm> {
         self.held.retain(|_, h| now - h.latched_at <= hold);
         let mut fresh = Vec::new();
         for mut a in found {
             match self.held.get_mut(&Self::key(&a)) {
                 Some(held) => {
+                    if held.attributed.is_some() != attributed {
+                        if attributed {
+                            // the alarm already spoke and stands; a later read's
+                            // attribution never silences it
+                            continue;
+                        }
+                        // escalation: the episode becomes the alarm, spoken once
+                        a.latched_at = now;
+                        *held = a.clone();
+                        fresh.push(a);
+                        continue;
+                    }
                     // two doors evaluate from different snapshots: the crossing that
                     // came later is the one to keep, never the snapshot that landed last
                     if a.at >= held.at {
@@ -2717,6 +3094,7 @@ impl AlarmLatch {
                     && a.dial_tender == dial_tender
                     && a.dial_param == dial_param
                     && now - a.latched_at <= hold
+                    && a.attributed.is_none()
             })
             .cloned()
             .collect();
@@ -2740,7 +3118,12 @@ impl AlarmLatch {
         let mut out: Vec<Alarm> = self
             .held
             .values()
-            .filter(|a| a.group == group && a.listener == listener && now - a.latched_at <= hold)
+            .filter(|a| {
+                a.group == group
+                    && a.listener == listener
+                    && now - a.latched_at <= hold
+                    && a.attributed.is_none()
+            })
             .cloned()
             .collect();
         out.sort_by(|x, y| {
@@ -3468,6 +3851,279 @@ mod tests {
 
     fn flipped(delta: f64, until: f64, flip_at: f64) -> Buffers {
         fly_flipped(delta, until, flip_at).0
+    }
+
+    /// The lagged pair: the dial taps its square wave (±`delta` around NEUTRAL, a
+    /// flip every 3 s, held at +`delta` from `quiet_from`) and the listener
+    /// answers `lag` seconds late — reading = gain · (dial(t − lag) − NEUTRAL) +
+    /// noise — with the coupling inverted from `flip_at` (the rooms'
+    /// sweep-inversion shape). The rooms' own-doing shape: the instantaneous
+    /// model carries the response lag as evidence, and the trip it manufactures
+    /// is what the attribution must separate from a real change.
+    fn lagged_pair(
+        delta: f64,
+        lag: f64,
+        gain: f64,
+        until: f64,
+        flip_at: Option<f64>,
+        quiet_from: Option<f64>,
+    ) -> Buffers {
+        let mut rng = Rng(0x1ea9_1a9_b0d9);
+        let half = 3.0; // s — one tap flip every half period
+        let dial_at = |t: f64| {
+            if let Some(q) = quiet_from {
+                if t >= q {
+                    return NEUTRAL + delta;
+                }
+            }
+            if t < 10.0 {
+                return NEUTRAL;
+            }
+            let phase = ((t - 10.0) / half).floor() as i64;
+            NEUTRAL
+                + if phase.rem_euclid(2) == 0 {
+                    delta
+                } else {
+                    -delta
+                }
+        };
+        let mut stream = Buffers::new();
+        for i in 0..2 {
+            stream.insert(
+                ("g".to_string(), tender(i)),
+                TenderBuffer::new(tender(i), usize::MAX, f64::INFINITY),
+            );
+        }
+        let mut dt = 10.0;
+        let mut kd: i64 = 0;
+        while dt < until {
+            stream
+                .get_mut(&("g".to_string(), tender(0)))
+                .unwrap()
+                .push(StreamRow {
+                    trial: kd + 1,
+                    t: dt,
+                    dials: [("param_0".to_string(), dial_at(dt))].into_iter().collect(),
+                    ..blank(&tender(0))
+                });
+            dt += 1.0;
+            kd += 1;
+        }
+        let mut lt = 10.0;
+        let mut kl: i64 = 0;
+        while lt < until {
+            let g = if flip_at.is_some_and(|f| lt >= f) {
+                -gain
+            } else {
+                gain
+            };
+            let reading = g * (dial_at(lt - lag) - NEUTRAL) + rng.gauss() * NOISE;
+            stream
+                .get_mut(&("g".to_string(), tender(1)))
+                .unwrap()
+                .push(StreamRow {
+                    trial: kl + 1,
+                    t: lt,
+                    dials: [("param_0".to_string(), NEUTRAL)].into_iter().collect(),
+                    readings: [("objective_0".to_string(), reading)].into_iter().collect(),
+                    ..blank(&tender(1))
+                });
+            lt += rng.uniform(0.25, 0.5);
+            kl += 1;
+        }
+        stream
+    }
+
+    #[test]
+    fn a_tap_lag_transient_attributes_and_never_counts() {
+        let w = Wants::default();
+        let stream = until(&lagged_pair(2.0, 1.0, 0.05, 470.0, None, None), 470.0);
+        let read = alarms_for_dial_read_with(
+            &stream,
+            "g",
+            &tender(0),
+            "param_0",
+            &w,
+            1.0,
+            &mut Completions::default(),
+        );
+        assert!(
+            read.crossings.is_empty(),
+            "the lag transient's trips are the tender's own doing: {:?}",
+            read.crossings
+        );
+        assert_eq!(read.attributed.len(), 1, "{:?}", read.attributed);
+        let a = &read.attributed[0];
+        let att = a
+            .attributed
+            .as_ref()
+            .expect("the attribution rides the alarm");
+        assert!(
+            att.lag > 0.7 && att.lag < 1.3,
+            "the pair's own lag {:.3}",
+            att.lag
+        );
+        assert!(
+            att.rerun_dz.abs() <= 1.0,
+            "the re-run stays within the allowance: {:+.2}",
+            att.rerun_dz
+        );
+        assert!(!att.steps.is_empty(), "the manifest names the taps");
+        // the plain getter — the checks' variant — carries only counted alarms
+        assert!(alarms_for_dial(&stream, "g", &tender(0), "param_0", &w, 1.0).is_empty());
+        let line = attribution_line(a);
+        assert!(
+            line.starts_with("ATTRIBUTED: tender-1/objective_0 <- tender-0/param_0 moved "),
+            "{line}"
+        );
+        assert!(
+            line.contains("the tender's own doing") && line.contains("not counted, no aimed pass"),
+            "{line}"
+        );
+        assert!(line.contains("→"), "the steps read on the line: {line}");
+    }
+
+    #[test]
+    fn a_real_change_on_top_of_taps_still_alarms() {
+        let w = Wants::default();
+        // the coupling flips at 448, inside the taps: the re-run still carries the
+        // flip — a gain change is no lag effect — so the alarm stands
+        let stream = until(
+            &lagged_pair(2.0, 1.0, 0.05, 470.0, Some(448.0), None),
+            470.0,
+        );
+        let read = alarms_for_dial_read_with(
+            &stream,
+            "g",
+            &tender(0),
+            "param_0",
+            &w,
+            1.0,
+            &mut Completions::default(),
+        );
+        assert!(
+            read.attributed.is_empty(),
+            "the coupling flip is no lag effect: {:?}",
+            read.attributed
+        );
+        assert_eq!(read.crossings.len(), 1, "{:?}", read.crossings);
+        let line = alarm_line(&read.crossings[0]);
+        assert!(line.starts_with("RESIDUAL ALARM:"), "{line}");
+    }
+
+    #[test]
+    fn a_trip_on_a_still_dial_alarms() {
+        let w = Wants::default();
+        // the taps stop at 452 (the dial holds at +delta); the coupling flips at
+        // 455 — the trip's manifest window holds no tap: the alarm stands even
+        // though the dial moved all night
+        let stream = until(
+            &lagged_pair(2.0, 1.0, 0.05, 470.0, Some(455.0), Some(452.0)),
+            470.0,
+        );
+        let read = alarms_for_dial_read_with(
+            &stream,
+            "g",
+            &tender(0),
+            "param_0",
+            &w,
+            1.0,
+            &mut Completions::default(),
+        );
+        assert!(
+            read.attributed.is_empty(),
+            "a trip with no tap on the manifest is never attributed: {:?}",
+            read.attributed
+        );
+        assert!(read.crossings.len() == 1, "{:?}", read.crossings);
+        let latch = AlarmLatch::new();
+        let hold = hold_secs(&w);
+        let fresh = latch.observe(read.crossings.clone(), hold, 470.0);
+        assert_eq!(fresh.len(), 1, "the alarm speaks");
+        assert_eq!(
+            latch
+                .active_for_dial("g", &tender(0), "param_0", 470.0, hold)
+                .len(),
+            1,
+            "the aimed pass answers a counted alarm"
+        );
+    }
+
+    #[test]
+    fn the_attribution_prints_its_replay() {
+        let w = Wants::default();
+        let stream = until(&lagged_pair(2.0, 1.0, 0.05, 470.0, None, None), 470.0);
+        let read = alarms_for_dial_read_with(
+            &stream,
+            "g",
+            &tender(0),
+            "param_0",
+            &w,
+            1.0,
+            &mut Completions::default(),
+        );
+        let a = &read.attributed[0];
+        let att = a.attributed.as_ref().unwrap();
+        let line = attribution_line(a);
+        assert!(
+            line.contains(&format!("moved {:+.2}sigma", a.dz)),
+            "the original trip: {line}"
+        );
+        assert!(
+            line.contains(&format!(
+                "lag {:.1}s reads {:+.2}sigma",
+                att.lag, att.rerun_dz
+            )),
+            "the re-run's trip and the lag: {line}"
+        );
+        let step = &att.steps[0];
+        assert!(
+            line.contains(&format!("{:.4}→{:.4}", step.from, step.to)),
+            "the steps read as from→to: {line}"
+        );
+    }
+
+    #[test]
+    fn an_attributed_episode_escalates_but_a_spoken_alarm_never_turns_attributed() {
+        let w = Wants::default();
+        let stream = until(&flipped(2.0, 456.0, 420.0), 450.0);
+        let mut a = alarms_for_dial(&stream, "g", &tender(0), "param_0", &w, 1.0).remove(0);
+        let hold = hold_secs(&w);
+        let mut latch = AlarmLatch::new();
+        a.attributed = Some(Attribution {
+            lag: 1.0,
+            rerun_dz: 0.1,
+            steps: vec![TapStep {
+                t: a.at - 1.0,
+                from: 48.0,
+                to: 52.0,
+            }],
+        });
+        // the attributed trip speaks on its own line and is never aimed
+        assert_eq!(
+            latch.observe_attributed(vec![a.clone()], hold, 100.0).len(),
+            1
+        );
+        assert!(
+            latch
+                .active_for_dial("g", &a.dial_tender, &a.dial_param, 100.0, hold)
+                .is_empty(),
+            "an attributed episode never fires the aimed pass"
+        );
+        // a later read that cannot explain it escalates: the alarm it always
+        // might have been, spoken once
+        let mut plain = a.clone();
+        plain.attributed = None;
+        plain.at += 1.0;
+        assert_eq!(latch.observe(vec![plain], hold, 101.0).len(), 1);
+        assert_eq!(
+            latch
+                .active_for_dial("g", &a.dial_tender, &a.dial_param, 101.0, hold)
+                .len(),
+            1
+        );
+        // and a spoken alarm is never silenced afterwards
+        assert_eq!(latch.observe_attributed(vec![a], hold, 102.0).len(), 0);
     }
 
     /// The CUSUM state of one (listener, reading) ← (dial, param) in an evaluation.
