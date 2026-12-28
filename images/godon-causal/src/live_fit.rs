@@ -3952,7 +3952,34 @@ mod tests {
             "the lag transient's trips are the tender's own doing: {:?}",
             read.crossings
         );
-        assert_eq!(read.attributed.len(), 1, "{:?}", read.attributed);
+        assert_eq!(
+            read.attributed.len(),
+            1,
+            "{:?}\nSTATE: {:?}",
+            read.attributed,
+            alarm_group(&stream, "g", &tender(1), None, &w, 1.0)
+                .unwrap()
+                .fits
+                .iter()
+                .flat_map(|f| f.relationships.iter())
+                .map(|r| (
+                    r.dial_tender.clone(),
+                    r.why.clone(),
+                    r.cusum.as_ref().map(|c| (
+                        c.k,
+                        c.h,
+                        c.fed,
+                        c.crossings,
+                        c.gate.held,
+                        c.z_mean,
+                        c.excitation,
+                        c.last
+                            .as_ref()
+                            .map(|x| (x.dz, x.since, x.at, x.sigma, x.sigma_fit)),
+                    )),
+                ))
+                .collect::<Vec<_>>()
+        );
         let a = &read.attributed[0];
         let att = a
             .attributed
