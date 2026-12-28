@@ -3854,12 +3854,13 @@ mod tests {
     }
 
     /// The lagged pair: the dial taps its square wave (±`delta` around NEUTRAL, a
-    /// flip every 3 s, held at +`delta` from `quiet_from`) and the listener
-    /// answers `lag` seconds late — reading = gain · (dial(t − lag) − NEUTRAL) +
-    /// noise — with the coupling inverted from `flip_at` (the rooms'
-    /// sweep-inversion shape). The rooms' own-doing shape: the instantaneous
-    /// model carries the response lag as evidence, and the trip it manufactures
-    /// is what the attribution must separate from a real change.
+    /// flip every 20 s — mostly still, the rooms' shape — held at +`delta` from
+    /// `quiet_from`) and the listener answers `lag` seconds late — reading =
+    /// gain · (dial(t − lag) − NEUTRAL) + noise — with the coupling inverted from
+    /// `flip_at` (the rooms' sweep-inversion shape). The rooms' own-doing shape:
+    /// the instantaneous model carries the response lag as evidence, and the
+    /// trip it manufactures is what the attribution must separate from a real
+    /// change.
     fn lagged_pair(
         delta: f64,
         lag: f64,
@@ -3869,7 +3870,7 @@ mod tests {
         quiet_from: Option<f64>,
     ) -> Buffers {
         let mut rng = Rng(0x1ea9_1a9_b0d9);
-        let half = 3.0; // s — one tap flip every half period
+        let half = 20.0; // s — one tap flip every half period; mostly still
         let dial_at = |t: f64| {
             if let Some(q) = quiet_from {
                 if t >= q {
