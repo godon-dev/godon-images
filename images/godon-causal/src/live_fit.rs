@@ -3869,7 +3869,7 @@ mod tests {
         flip_at: Option<f64>,
         quiet_from: Option<f64>,
     ) -> Buffers {
-        let mut rng = Rng(0x1ea9_1a9_b0d9);
+        let mut rng = Rng(0x01ea_91a9_b0d9);
         let half = 20.0; // s — one tap flip every half period; mostly still
         let dial_at = |t: f64| {
             if let Some(q) = quiet_from {
