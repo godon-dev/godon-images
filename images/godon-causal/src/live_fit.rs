@@ -1877,6 +1877,11 @@ pub fn alarm_group_with(
                             &y,
                             wants.max_window_secs,
                         );
+                        // no alignment found is no lag at all: the re-run would be
+                        // the live pass itself, explaining nothing — never attribute
+                        if lag <= 0.0 {
+                            return None;
+                        }
                         let stamps: Vec<f64> = det_at.iter().map(|t| t - lag).collect();
                         let delayed = column_values(dial_buf.iter(), &rel.dial_param, &stamps);
                         let rerun_dz = rerun_trip(
@@ -1890,11 +1895,14 @@ pub fn alarm_group_with(
                             since_instant - lag,
                             det_at[det_at.len() - 1],
                         );
-                        (rerun_dz.abs() <= k && !steps.is_empty()).then_some(Attribution {
-                            lag,
-                            rerun_dz,
-                            steps,
-                        })
+                        // quieter than the live pass, within the allowance, with the
+                        // taps on the manifest — or the lag explained nothing
+                        (rerun_dz.abs() <= k && rerun_dz.abs() < dz.abs() && !steps.is_empty())
+                            .then_some(Attribution {
+                                lag,
+                                rerun_dz,
+                                steps,
+                            })
                     });
                 Alarm {
                     group: group.to_string(),
@@ -2237,7 +2245,7 @@ fn lag_correlation(
 /// listener's readings over the scored rows — |Pearson| argmax over the
 /// detection rows' own time offsets, refined on a grid of the rows' own median
 /// gap (the data's clock; never a picked step), ties → the smallest lag. 0.0
-/// when nothing aligns — a re-run at 0.0 is the original pass, which never
+/// when nothing aligns — the caller reads it as no lag found and never
 /// attributes.
 fn pair_lag(
     dial: &TenderBuffer<StreamRow>,
@@ -2336,15 +2344,24 @@ fn rerun_trip(
     } else {
         stream_fit::fit(&x_rows, &x_col).ok()?.residual
     };
+    let mean_x2 = if x_col.is_empty() {
+        0.0
+    } else {
+        x_col.iter().map(|v| v * v).sum::<f64>() / x_col.len() as f64
+    };
     let excitation_sq = if x_tilde.is_empty() {
         0.0
     } else {
         x_tilde.iter().map(|v| v * v).sum::<f64>() / x_tilde.len() as f64
     };
-    // the delayed column that stops moving apart from the others carries no
-    // evidence of its own: the re-run cannot trip, and that is the honest read
-    if !excitation_sq.is_finite() || excitation_sq <= 0.0 {
-        return Some(0.0);
+    // the live pass's own no-excitation rule, verbatim: a delayed column that
+    // stops moving apart from the others gives the re-run nothing to feed — it
+    // cannot speak, and a re-run that cannot speak never attributes
+    if !excitation_sq.is_finite()
+        || (mean_x2 > 0.0 && excitation_sq <= 1e-20 * mean_x2)
+        || (mean_x2 == 0.0 && excitation_sq <= 1e-20)
+    {
+        return None;
     }
     let sqrt_s = excitation_sq.sqrt();
     let rows: Vec<Vec<f64>> = scored
