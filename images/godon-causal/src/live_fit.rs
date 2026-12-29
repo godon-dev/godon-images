@@ -1895,14 +1895,13 @@ pub fn alarm_group_with(
                             since_instant - lag,
                             det_at[det_at.len() - 1],
                         );
-                        // quieter than the live pass, within the allowance, with the
-                        // taps on the manifest — or the lag explained nothing
-                        (rerun_dz.abs() <= k && rerun_dz.abs() < dz.abs() && !steps.is_empty())
-                            .then_some(Attribution {
-                                lag,
-                                rerun_dz,
-                                steps,
-                            })
+                        // within the allowance, with the taps on the manifest, and a
+                        // lag that was actually found — or the alarm stands
+                        (rerun_dz.abs() <= k && !steps.is_empty()).then_some(Attribution {
+                            lag,
+                            rerun_dz,
+                            steps,
+                        })
                     });
                 Alarm {
                     group: group.to_string(),
