@@ -1948,12 +1948,8 @@ pub fn alarm_group_with(
                         diag.rerun_dz = Some(rerun_dz);
                         // the manifest: the taps whose transients the run's own
                         // mean carries, straight from the dial's rows
-                        let steps = taps_between(
-                            dial_buf.iter(),
-                            &rel.dial_param,
-                            window.0,
-                            window.1,
-                        );
+                        let steps =
+                            taps_between(dial_buf.iter(), &rel.dial_param, window.0, window.1);
                         diag.taps = steps.len();
                         // within the allowance, with the taps on the manifest, and a
                         // lag that was actually found — or the alarm stands
@@ -2985,8 +2981,17 @@ pub fn attribution_diag_line(a: &Alarm) -> String {
         .unwrap_or_else(|| "-".to_string());
     format!(
         "ATTR-DIAG {}/{} <- {}/{} at {:.1} verdict {} lag {} rerun_dz {} k {:.3} window {} taps {}",
-        a.listener, a.reading, a.dial_tender, a.dial_param, a.at, verdict, num(d.lag),
-        num(d.rerun_dz), d.k, window, d.taps
+        a.listener,
+        a.reading,
+        a.dial_tender,
+        a.dial_param,
+        a.at,
+        verdict,
+        num(d.lag),
+        num(d.rerun_dz),
+        d.k,
+        window,
+        d.taps
     )
 }
 
@@ -4337,7 +4342,10 @@ mod tests {
         );
         assert_eq!(read.attributed.len(), 1, "{:?}", read.attributed);
         let a = &read.attributed[0];
-        let att = a.attributed.as_ref().expect("the attribution rides the alarm");
+        let att = a
+            .attributed
+            .as_ref()
+            .expect("the attribution rides the alarm");
         let line = attribution_diag_line(a);
         assert!(line.contains("verdict attributed "), "{line}");
         assert!(line.contains(&format!("lag {:.3} ", att.lag)), "{line}");
@@ -4345,7 +4353,10 @@ mod tests {
             line.contains(&format!("rerun_dz {:.3} ", att.rerun_dz)),
             "{line}"
         );
-        assert!(line.contains(&format!("taps {}", att.steps.len())), "{line}");
+        assert!(
+            line.contains(&format!("taps {}", att.steps.len())),
+            "{line}"
+        );
         assert!(line.contains("window ["), "{line}");
         assert!(line.contains("k 1.000"), "{line}");
     }
@@ -4355,7 +4366,10 @@ mod tests {
         // both standing fixtures of the existing five: the alarm stands, so
         // the diag names a failure — never `attributed` — beside the values
         for stream in [
-            until(&lagged_pair(2.0, 1.0, 0.05, 470.0, Some(448.0), None), 470.0),
+            until(
+                &lagged_pair(2.0, 1.0, 0.05, 470.0, Some(448.0), None),
+                470.0,
+            ),
             until(
                 &lagged_pair(2.0, 1.0, 0.05, 470.0, Some(455.0), Some(452.0)),
                 470.0,
