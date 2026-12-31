@@ -24,7 +24,7 @@ use axum::{
     routing::{delete, get, post},
     Router,
 };
-use log::info;
+use log::{debug, info};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -4540,6 +4540,7 @@ async fn walk_view(
         .observe(found.crossings, hold, now);
     for a in &fresh {
         info!("{}", live_fit::alarm_line(a));
+        debug!("{}", live_fit::attribution_diag_line(a));
     }
     // the tender's own doing (the known taps, 12-28): spoken once on its own
     // line, never counted against the budget, never answered with an aimed pass
@@ -4550,6 +4551,7 @@ async fn walk_view(
         .observe_attributed(found.attributed, hold, now);
     for a in &owned {
         info!("{}", live_fit::attribution_line(a));
+        debug!("{}", live_fit::attribution_diag_line(a));
     }
     let active =
         state
