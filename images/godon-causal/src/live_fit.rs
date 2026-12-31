@@ -1028,6 +1028,40 @@ pub struct Attribution {
     pub steps: Vec<TapStep>,
 }
 
+/// The attribution evaluation's whole decision, for the debug line (patch 1):
+/// every condition's value beside the verdict, so a room's close read says
+/// why each counted alarm stood — never a guess. The rule is a chain (no dial
+/// buffer → no lag → no speaking re-run), so a value exists only up to the
+/// point the chain stopped; the line prints what exists.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttrDiag {
+    /// The first failed condition, in the rule's own evaluation order.
+    pub verdict: AttrVerdict,
+    /// The pair's derived lag; `None` when no lag was found.
+    pub lag: Option<f64>,
+    /// The delayed-column re-run's own shift; `None` when the re-run could
+    /// not speak.
+    pub rerun_dz: Option<f64>,
+    /// The CUSUM's allowance the re-run is held against.
+    pub k: f64,
+    /// The manifest window [since − lag, last detection instant], when a lag
+    /// was found.
+    pub window: Option<(f64, f64)>,
+    /// Taps found on the manifest window.
+    pub taps: usize,
+}
+
+/// The attribution rule's verdicts, in its own evaluation order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AttrVerdict {
+    Attributed,
+    NoDialBuffer,
+    NoLag,
+    RerunUnavailable,
+    OverAllowance,
+    ManifestEmpty,
+}
+
 /// What one relationship's alarm says at one evaluation.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Alarm {
@@ -1082,6 +1116,11 @@ pub struct Alarm {
     /// so a replay reads the whole decision from the log alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attributed: Option<Attribution>,
+    /// The attribution evaluation's whole decision (patch 1's debug line).
+    /// Skipped in the page JSON — the walk view stays byte-identical; the
+    /// line rides the log only.
+    #[serde(skip)]
+    pub attr_diag: AttrDiag,
 }
 
 /// The CUSUM's state of one relationship at one evaluation.
@@ -1866,6 +1905,18 @@ pub fn alarm_group_with(
                 // Fail-safe: no re-run, no manifest tap, or a re-run over the
                 // allowance is the alarm exactly as before.
                 let since_instant = fed[since_idx].0;
+                // THE FAILURE-PATH DIAGNOSTIC (patch 1): the diag carries every
+                // value that exists at the point the chain stops, beside the
+                // first failed condition in the rule's own order. The decision
+                // itself is byte-identical to before.
+                let mut diag = AttrDiag {
+                    verdict: AttrVerdict::NoDialBuffer,
+                    lag: None,
+                    rerun_dz: None,
+                    k,
+                    window: None,
+                    taps: 0,
+                };
                 let owned = stream
                     .get(&(group.to_string(), rel.dial_tender.clone()))
                     .and_then(|dial_buf| {
@@ -1880,28 +1931,50 @@ pub fn alarm_group_with(
                         // no alignment found is no lag at all: the re-run would be
                         // the live pass itself, explaining nothing — never attribute
                         if lag <= 0.0 {
+                            diag.verdict = AttrVerdict::NoLag;
                             return None;
                         }
+                        diag.lag = Some(lag);
+                        let window = (since_instant - lag, det_at[det_at.len() - 1]);
+                        diag.window = Some(window);
                         let stamps: Vec<f64> = det_at.iter().map(|t| t - lag).collect();
                         let delayed = column_values(dial_buf.iter(), &rel.dial_param, &stamps);
-                        let rerun_dz = rerun_trip(
+                        let Some(rerun_dz) = rerun_trip(
                             &scored, &det_at, &y, &others, &columns, &delayed, gain_old, unit, k, h,
-                        )?;
+                        ) else {
+                            diag.verdict = AttrVerdict::RerunUnavailable;
+                            return None;
+                        };
+                        diag.rerun_dz = Some(rerun_dz);
                         // the manifest: the taps whose transients the run's own
                         // mean carries, straight from the dial's rows
                         let steps = taps_between(
                             dial_buf.iter(),
                             &rel.dial_param,
-                            since_instant - lag,
-                            det_at[det_at.len() - 1],
+                            window.0,
+                            window.1,
                         );
+                        diag.taps = steps.len();
                         // within the allowance, with the taps on the manifest, and a
                         // lag that was actually found — or the alarm stands
-                        (rerun_dz.abs() <= k && !steps.is_empty()).then_some(Attribution {
-                            lag,
-                            rerun_dz,
-                            steps,
-                        })
+                        let within = rerun_dz.abs() <= k;
+                        if within && !steps.is_empty() {
+                            diag.verdict = AttrVerdict::Attributed;
+                            Some(Attribution {
+                                lag,
+                                rerun_dz,
+                                steps,
+                            })
+                        } else {
+                            // the first failed condition in the rule's own order;
+                            // every value rides the diag beside it
+                            diag.verdict = if !within {
+                                AttrVerdict::OverAllowance
+                            } else {
+                                AttrVerdict::ManifestEmpty
+                            };
+                            None
+                        }
                     });
                 Alarm {
                     group: group.to_string(),
@@ -1927,6 +2000,7 @@ pub fn alarm_group_with(
                     crossings,
                     latched_at: 0.0,
                     attributed: owned,
+                    attr_diag: diag,
                 }
             });
             // the truth alarm releases the hold (ruled 12-26): the CUSUM
@@ -2883,6 +2957,36 @@ pub fn attribution_line(a: &Alarm) -> String {
         att.lag,
         att.rerun_dz,
         steps
+    )
+}
+
+/// The debug line beside every spoken alarm (patch 1): the attribution
+/// evaluation's whole decision on one greppable line — the verdict (the first
+/// failed condition in the rule's own order, or `attributed`) beside every
+/// value that exists at the point the chain stopped. Emitted at debug next to
+/// the info line; the info lines stay byte-identical.
+pub fn attribution_diag_line(a: &Alarm) -> String {
+    let d = &a.attr_diag;
+    let verdict = match d.verdict {
+        AttrVerdict::Attributed => "attributed",
+        AttrVerdict::NoDialBuffer => "no-dial-buffer",
+        AttrVerdict::NoLag => "no-lag",
+        AttrVerdict::RerunUnavailable => "rerun-unavailable",
+        AttrVerdict::OverAllowance => "over-allowance",
+        AttrVerdict::ManifestEmpty => "manifest-empty",
+    };
+    let num = |v: Option<f64>| {
+        v.map(|x| format!("{x:.3}"))
+            .unwrap_or_else(|| "-".to_string())
+    };
+    let window = d
+        .window
+        .map(|(w0, w1)| format!("[{w0:.1},{w1:.1}]"))
+        .unwrap_or_else(|| "-".to_string());
+    format!(
+        "ATTR-DIAG {}/{} <- {}/{} at {:.1} verdict {} lag {} rerun_dz {} k {:.3} window {} taps {}",
+        a.listener, a.reading, a.dial_tender, a.dial_param, a.at, verdict, num(d.lag),
+        num(d.rerun_dz), d.k, window, d.taps
     )
 }
 
@@ -4168,6 +4272,112 @@ mod tests {
         );
         // and a spoken alarm is never silenced afterwards
         assert_eq!(latch.observe_attributed(vec![a], hold, 102.0).len(), 0);
+    }
+
+    #[test]
+    fn the_diag_line_renders_every_verdict() {
+        // each failure print, on a hand-set diag: the line names the verdict
+        // and prints "-" where the chain stopped before a value existed
+        let w = Wants::default();
+        let stream = until(&lagged_pair(2.0, 1.0, 0.05, 470.0, None, None), 470.0);
+        let read = alarms_for_dial_read_with(
+            &stream,
+            "g",
+            &tender(0),
+            "param_0",
+            &w,
+            1.0,
+            &mut Completions::default(),
+        );
+        let base = read.attributed[0].clone();
+        for (verdict, word) in [
+            (AttrVerdict::NoDialBuffer, "no-dial-buffer"),
+            (AttrVerdict::NoLag, "no-lag"),
+            (AttrVerdict::RerunUnavailable, "rerun-unavailable"),
+            (AttrVerdict::OverAllowance, "over-allowance"),
+            (AttrVerdict::ManifestEmpty, "manifest-empty"),
+            (AttrVerdict::Attributed, "attributed"),
+        ] {
+            let mut a = base.clone();
+            a.attr_diag = AttrDiag {
+                verdict,
+                lag: None,
+                rerun_dz: None,
+                k: 1.0,
+                window: None,
+                taps: 0,
+            };
+            let line = attribution_diag_line(&a);
+            assert!(
+                line.starts_with("ATTR-DIAG tender-1/objective_0 <- tender-0/param_0 at "),
+                "{line}"
+            );
+            assert!(line.contains(&format!("verdict {word} ")), "{line}");
+            assert!(
+                line.contains("lag - rerun_dz - k 1.000 window - taps 0"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_diag_line_carries_the_attributed_path_with_its_values() {
+        // the plain lag transient: the existing attribution test pins lag,
+        // rerun_dz and the manifest — the diag line must carry the same values
+        let w = Wants::default();
+        let stream = until(&lagged_pair(2.0, 1.0, 0.05, 470.0, None, None), 470.0);
+        let read = alarms_for_dial_read_with(
+            &stream,
+            "g",
+            &tender(0),
+            "param_0",
+            &w,
+            1.0,
+            &mut Completions::default(),
+        );
+        assert_eq!(read.attributed.len(), 1, "{:?}", read.attributed);
+        let a = &read.attributed[0];
+        let att = a.attributed.as_ref().expect("the attribution rides the alarm");
+        let line = attribution_diag_line(a);
+        assert!(line.contains("verdict attributed "), "{line}");
+        assert!(line.contains(&format!("lag {:.3} ", att.lag)), "{line}");
+        assert!(
+            line.contains(&format!("rerun_dz {:.3} ", att.rerun_dz)),
+            "{line}"
+        );
+        assert!(line.contains(&format!("taps {}", att.steps.len())), "{line}");
+        assert!(line.contains("window ["), "{line}");
+        assert!(line.contains("k 1.000"), "{line}");
+    }
+
+    #[test]
+    fn a_counted_alarms_diag_names_a_failure_verdict() {
+        // both standing fixtures of the existing five: the alarm stands, so
+        // the diag names a failure — never `attributed` — beside the values
+        for stream in [
+            until(&lagged_pair(2.0, 1.0, 0.05, 470.0, Some(448.0), None), 470.0),
+            until(
+                &lagged_pair(2.0, 1.0, 0.05, 470.0, Some(455.0), Some(452.0)),
+                470.0,
+            ),
+        ] {
+            let w = Wants::default();
+            let read = alarms_for_dial_read_with(
+                &stream,
+                "g",
+                &tender(0),
+                "param_0",
+                &w,
+                1.0,
+                &mut Completions::default(),
+            );
+            assert_eq!(read.crossings.len(), 1, "{:?}", read.crossings);
+            assert!(read.attributed.is_empty(), "{:?}", read.attributed);
+            let line = attribution_diag_line(&read.crossings[0]);
+            assert!(line.starts_with("ATTR-DIAG "), "{line}");
+            assert!(!line.contains("verdict attributed "), "{line}");
+            assert!(line.contains("k 1.000"), "{line}");
+        }
     }
 
     /// The CUSUM state of one (listener, reading) ← (dial, param) in an evaluation.

@@ -117,4 +117,12 @@ pub fn init() {
 
     let _ = log::set_boxed_logger(logger);
     log::set_max_level(level);
+    // THE ARRIVAL CHECK (patch 1): the effective filter on one startup line,
+    // so the post-reinstall estate read greps it before any room dispatch — a
+    // diagnostic channel that never opened is caught here, not after a flight.
+    log::info!(
+        "log filter in force: RUST_LOG={:?} max={:?}",
+        std::env::var("RUST_LOG").ok(),
+        level
+    );
 }
