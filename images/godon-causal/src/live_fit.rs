@@ -1062,6 +1062,19 @@ pub enum AttrVerdict {
     ManifestEmpty,
 }
 
+/// The verdict for one evaluation, in the rule's own order: the allowance is
+/// checked before the manifest, so a trip failing both names the allowance.
+/// Pure, so the order is pinned by a test rather than by a fixture.
+fn attr_verdict(within: bool, manifested: bool) -> AttrVerdict {
+    if within && manifested {
+        AttrVerdict::Attributed
+    } else if !within {
+        AttrVerdict::OverAllowance
+    } else {
+        AttrVerdict::ManifestEmpty
+    }
+}
+
 /// What one relationship's alarm says at one evaluation.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Alarm {
@@ -1954,8 +1967,8 @@ pub fn alarm_group_with(
                         // within the allowance, with the taps on the manifest, and a
                         // lag that was actually found — or the alarm stands
                         let within = rerun_dz.abs() <= k;
-                        if within && !steps.is_empty() {
-                            diag.verdict = AttrVerdict::Attributed;
+                        diag.verdict = attr_verdict(within, !steps.is_empty());
+                        if diag.verdict == AttrVerdict::Attributed {
                             Some(Attribution {
                                 lag,
                                 rerun_dz,
@@ -1964,11 +1977,6 @@ pub fn alarm_group_with(
                         } else {
                             // the first failed condition in the rule's own order;
                             // every value rides the diag beside it
-                            diag.verdict = if !within {
-                                AttrVerdict::OverAllowance
-                            } else {
-                                AttrVerdict::ManifestEmpty
-                            };
                             None
                         }
                     });
@@ -4280,6 +4288,16 @@ mod tests {
     }
 
     #[test]
+    fn the_verdict_order_is_pinned() {
+        // the rule's own order: the allowance before the manifest — a trip
+        // failing both names the allowance; only both-passing attributes
+        assert_eq!(attr_verdict(true, true), AttrVerdict::Attributed);
+        assert_eq!(attr_verdict(false, true), AttrVerdict::OverAllowance);
+        assert_eq!(attr_verdict(false, false), AttrVerdict::OverAllowance);
+        assert_eq!(attr_verdict(true, false), AttrVerdict::ManifestEmpty);
+    }
+
+    #[test]
     fn the_diag_line_renders_every_verdict() {
         // each failure print, on a hand-set diag: the line names the verdict
         // and prints "-" where the chain stopped before a value existed
@@ -4323,6 +4341,21 @@ mod tests {
                 "{line}"
             );
         }
+        // a mixed production shape: the chain stopped at the re-run — lag and
+        // window exist, rerun_dz does not
+        let mut a = base.clone();
+        a.attr_diag = AttrDiag {
+            verdict: AttrVerdict::RerunUnavailable,
+            lag: Some(1.023),
+            rerun_dz: None,
+            k: 1.0,
+            window: Some((437.8, 439.8)),
+            taps: 0,
+        };
+        let line = attribution_diag_line(&a);
+        assert!(line.contains("verdict rerun-unavailable "), "{line}");
+        assert!(line.contains("lag 1.023 rerun_dz - "), "{line}");
+        assert!(line.contains("window [437.8,439.8] taps 0"), "{line}");
     }
 
     #[test]
