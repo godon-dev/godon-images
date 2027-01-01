@@ -4418,8 +4418,7 @@ mod tests {
         // denominator: the floor denominators at the rows' grid variance and
         // the zero numerator reads the standing estimate — no NaN, no explosion
         // (decision changed by patch 2 §1: before the guard this read NaN)
-        let still: Vec<(f64, f64, f64, f64)> =
-            (0..5).map(|i| (i as f64, 0.0, 1.0, 0.0)).collect();
+        let still: Vec<(f64, f64, f64, f64)> = (0..5).map(|i| (i as f64, 0.0, 1.0, 0.0)).collect();
         let r = gain_reestimate(0.02, &still);
         assert_eq!(r.denom, 0.0);
         assert!(!r.insufficient_data, "5 rows meet the guard");
@@ -4436,9 +4435,8 @@ mod tests {
         // the standing estimate is kept and the reading says insufficient data —
         // whatever the residuals carry, nothing explodes.
         for rows in 1..MIN_RUN_ROWS {
-            let run: Vec<(f64, f64, f64, f64)> = (0..rows)
-                .map(|i| (i as f64, 0.0, 5.0, 1e-4))
-                .collect();
+            let run: Vec<(f64, f64, f64, f64)> =
+                (0..rows).map(|i| (i as f64, 0.0, 5.0, 1e-4)).collect();
             let r = gain_reestimate(0.02, &run);
             assert!(r.insufficient_data, "{rows} rows must be refused");
             assert_eq!(
@@ -4477,8 +4475,7 @@ mod tests {
         // at/above the guard, a run whose dial barely moved apart from the
         // others: unfloored the least squares explodes (numer/denom ~ 5e4
         // here); floored at the rows' own click-grid variance it cannot.
-        let run: Vec<(f64, f64, f64, f64)> =
-            (0..6).map(|i| (i as f64, 0.0, 5.0, 1e-4)).collect();
+        let run: Vec<(f64, f64, f64, f64)> = (0..6).map(|i| (i as f64, 0.0, 5.0, 1e-4)).collect();
         let denom: f64 = run.iter().map(|s| s.3 * s.3).sum();
         let numer: f64 = run.iter().map(|s| s.3 * s.2).sum();
         assert!(
