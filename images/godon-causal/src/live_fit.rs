@@ -1075,29 +1075,60 @@ fn attr_verdict(within: bool, manifested: bool) -> AttrVerdict {
     }
 }
 
+/// The short-run guard's minimum detection-run length (patch 2 §1, PROPOSED
+/// 2027-01-01, NOT ruled): a detection run shorter than this refuses the gain
+/// re-estimate — the standing estimate is kept and the alarm's gain reading is
+/// marked "insufficient data". Room A's REAL alarm #1 had exactly 5 rows, so
+/// the threshold interacts with real alarms and cannot be tuned on n=2. The
+/// fail-safe default stands (source doctrine, verbatim): an untrusted reading
+/// leaves the alarm standing counted, and the guard never touches detection.
+pub const MIN_RUN_ROWS: usize = 5;
+
+/// One click is one unit of the fit's input column (the dial in clicks); within
+/// a click the row's true phase lies anywhere in the step, uniformly — variance
+/// step²/12 = 1/12 per row. The 12-26 unit floor's own quantization logic,
+/// applied to the least-squares denominator: a run whose recorded movement is
+/// ~0 still denominators at its rows' grid variance, so it cannot explode.
+const CLICK_GRID_VARIANCE: f64 = 1.0 / 12.0;
+
 /// The run's gain re-estimate over [since, the window's end): the least-squares
 /// change on the dial's own movement, on top of the standing estimate — the
-/// exact value the change implies, no centre in it. Extracted pure (patch 2
-/// prep) so the short-run guard's tests pin the arithmetic itself rather than
-/// a fixture.
+/// exact value the change implies, no centre in it. Pure, so the short-run
+/// guard's tests pin the arithmetic itself rather than a fixture.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GainReading {
-    /// The gain the run implies, on top of `gain_old`.
+    /// The gain the run implies, on top of `gain_old` — `gain_old` itself when
+    /// the run is too short and the computation is refused.
     pub gain_new: f64,
-    /// The least-squares denominator Σ(dial²) over the run.
+    /// The least-squares denominator Σ(dial²) over the run, before the floor.
     pub denom: f64,
+    /// Whether the run was too short to trust the re-estimate (patch 2 §1).
+    pub insufficient_data: bool,
 }
 
 /// `run` holds the fed samples in order: (t, z, the partial residual, the
 /// dial's partialled movement).
 pub fn gain_reestimate(gain_old: f64, run: &[(f64, f64, f64, f64)]) -> GainReading {
     let denom: f64 = run.iter().map(|s| s.3 * s.3).sum();
-    let gain_new = if denom > 0.0 {
-        gain_old + run.iter().map(|s| s.3 * s.2).sum::<f64>() / denom
-    } else {
-        f64::NAN
-    };
-    GainReading { gain_new, denom }
+    if run.len() < MIN_RUN_ROWS {
+        // refuse the computation: the standing estimate stands and the reading
+        // says so — the alarm itself is untouched (the fail-safe default)
+        return GainReading {
+            gain_new: gain_old,
+            denom,
+            insufficient_data: true,
+        };
+    }
+    let numer: f64 = run.iter().map(|s| s.3 * s.2).sum();
+    // floor the denominator at the rows' own click-grid variance so a run whose
+    // dial barely moved apart from the others cannot explode (room B recorded
+    // gain_new = −2.21 on a 4-row run where normal gains are ~0.02)
+    let denom_eff = denom.max(run.len() as f64 * CLICK_GRID_VARIANCE);
+    GainReading {
+        gain_new: gain_old + numer / denom_eff,
+        denom,
+        insufficient_data: false,
+    }
 }
 
 /// What one relationship's alarm says at one evaluation.
@@ -1124,8 +1155,22 @@ pub struct Alarm {
     pub gain_old: f64,
     pub bar: f64,
     /// The gain the run implies, over [since, the window's end), on top of gain_old —
-    /// the run's least-squares change.
+    /// the run's least-squares change. Under the short-run guard (patch 2 §1) a
+    /// too-short run keeps `gain_old` here and marks the reading below.
     pub gain_new: f64,
+    /// The least-squares denominator Σ(dial²) over the detection run, before the
+    /// guard's floor — logged per alarm (patch 2 §3) so short-run artifacts are
+    /// read directly instead of inferred. Log-only: the walk view stays
+    /// byte-identical.
+    #[serde(skip)]
+    pub gain_denom: f64,
+    /// The short-run guard's mark (patch 2 §1): the detection run was shorter
+    /// than [`MIN_RUN_ROWS`], the re-estimate was refused and the standing
+    /// estimate kept. The alarm stands counted regardless (the fail-safe
+    /// default); serialized only when it binds, so pages stay byte-identical
+    /// otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gain_insufficient_data: bool,
     /// The unit in force: the reference window's scatter — the fit's σ_short, which
     /// ends where the detection window begins, so a change inside it cannot move the
     /// unit the input is scaled by — floored at the click grid the dial rides
@@ -1134,6 +1179,12 @@ pub struct Alarm {
     /// The fit's σ_short as the reference window read it, before any floor —
     /// the replay reads the floor's binding from this.
     pub sigma_fit: f64,
+    /// √S — the RMS of the dial's movement the other moving dials do not explain
+    /// over the detection window. With [`Alarm::sigma`] it forms the σ yardstick
+    /// (unit × √excitation) the diag line logs per alarm (patch 2 §3), so
+    /// relative σ values convert back to absolute ones. Log-only.
+    #[serde(skip)]
+    pub excitation: f64,
     /// The dial's center the demodulation measured against, and its loudest
     /// excursion over the detection window — the aimed levels' rest and amplitude
     /// when no curve knows better.
@@ -1928,7 +1979,7 @@ pub fn alarm_group_with(
                 let dz = run.iter().map(|s| s.1).sum::<f64>() / n;
                 // the run's gain change by least squares on the dial's own movement:
                 // the exact value the change implies, no centre in it
-                let gain_new = gain_reestimate(gain_old, run).gain_new;
+                let reading = gain_reestimate(gain_old, run);
                 // THE ATTRIBUTION (the known taps, ruled 2026-12-28): the room
                 // answers the dial late — re-running the identical scoring with
                 // the dial's column shifted by the pair's own derived lag
@@ -2013,9 +2064,12 @@ pub fn alarm_group_with(
                     dz,
                     gain_old,
                     bar: this.bar,
-                    gain_new,
+                    gain_new: reading.gain_new,
+                    gain_denom: reading.denom,
+                    gain_insufficient_data: reading.insufficient_data,
                     sigma: unit,
                     sigma_fit: f.sigma_short,
+                    excitation: sqrt_s,
                     center: m.center,
                     excursion,
                     run_samples: run.len(),
@@ -2945,7 +2999,7 @@ pub fn alarm_line(a: &Alarm) -> String {
     // so any replay stays checkable from the log alone. An honest unit
     // (σ_fit ≥ floor) prints byte-identically to before the floor existed.
     let floor = a.gain_old.abs() / (12.0f64).sqrt();
-    if a.sigma_fit < floor {
+    let line = if a.sigma_fit < floor {
         format!(
             "{base} | unit {:.3e} over the fit's {:.3e}: floor |gain| {:.5} · 1 click · 1/√12 (the quantization fraction)",
             a.sigma,
@@ -2954,6 +3008,16 @@ pub fn alarm_line(a: &Alarm) -> String {
         )
     } else {
         base
+    };
+    // THE SHORT-RUN GUARD's mark (patch 2 §1): the re-estimate was refused, the
+    // standing estimate kept — the alarm stands counted either way (fail-safe).
+    if a.gain_insufficient_data {
+        format!(
+            "{line} | gain reading insufficient data: {} rows < {} — the standing estimate is kept, the alarm stands counted",
+            a.run_samples, MIN_RUN_ROWS
+        )
+    } else {
+        line
     }
 }
 
@@ -2988,7 +3052,11 @@ pub fn attribution_line(a: &Alarm) -> String {
 /// evaluation's whole decision on one greppable line — the verdict (the first
 /// failed condition in the rule's own order, or `attributed`) beside every
 /// value that exists at the point the chain stopped. Emitted at debug next to
-/// the info line; the info lines stay byte-identical.
+/// the info line; the info lines stay byte-identical. Patch 2 §3 rides here:
+/// the detection-run length, the least-squares denominator and the σ yardstick
+/// (unit × √excitation) per spoken alarm — counted and attributed alike — so
+/// relative σ values convert back to absolute ones and short-run artifacts are
+/// read directly, not inferred.
 pub fn attribution_diag_line(a: &Alarm) -> String {
     let d = &a.attr_diag;
     let verdict = match d.verdict {
@@ -3008,7 +3076,7 @@ pub fn attribution_diag_line(a: &Alarm) -> String {
         .map(|(w0, w1)| format!("[{w0:.1},{w1:.1}]"))
         .unwrap_or_else(|| "-".to_string());
     format!(
-        "ATTR-DIAG {}/{} <- {}/{} at {:.1} verdict {} lag {} rerun_dz {} k {:.3} window {} taps {}",
+        "ATTR-DIAG {}/{} <- {}/{} at {:.1} verdict {} lag {} rerun_dz {} k {:.3} window {} taps {} run {} denom {:.6e} yardstick {:.6e} (unit {:.6e} × √excitation {:.6e}){}",
         a.listener,
         a.reading,
         a.dial_tender,
@@ -3019,7 +3087,17 @@ pub fn attribution_diag_line(a: &Alarm) -> String {
         num(d.rerun_dz),
         d.k,
         window,
-        d.taps
+        d.taps,
+        a.run_samples,
+        a.gain_denom,
+        a.sigma * a.excitation,
+        a.sigma,
+        a.excitation,
+        if a.gain_insufficient_data {
+            " gain-reading insufficient-data"
+        } else {
+            ""
+        }
     )
 }
 
@@ -4332,14 +4410,151 @@ mod tests {
         let numer: f64 = run.iter().map(|s| s.3 * s.2).sum();
         let r = gain_reestimate(0.02, &run);
         assert_eq!(r.denom, denom);
+        assert!(!r.insufficient_data, "5 rows meet the guard");
+        // denom 19 stands far above the rows' grid variance (5/12): the floor
+        // never binds and the value is the unfloored least squares
         assert_eq!(r.gain_new, 0.02 + numer / denom);
-        // a run whose dial did not move apart from the others has no
-        // denominator: the re-estimate cannot speak (NaN), as before
+        // a run whose dial did not move apart from the others has no recorded
+        // denominator: the floor denominators at the rows' grid variance and
+        // the zero numerator reads the standing estimate — no NaN, no explosion
+        // (decision changed by patch 2 §1: before the guard this read NaN)
         let still: Vec<(f64, f64, f64, f64)> =
             (0..5).map(|i| (i as f64, 0.0, 1.0, 0.0)).collect();
         let r = gain_reestimate(0.02, &still);
         assert_eq!(r.denom, 0.0);
-        assert!(r.gain_new.is_nan());
+        assert!(!r.insufficient_data, "5 rows meet the guard");
+        assert_eq!(r.gain_new, 0.02, "0 over the floored denominator keeps it");
+    }
+
+    // ─── The short-run guard on the gain re-estimate (patch 2 §1) ──────────────
+
+    #[test]
+    fn a_run_shorter_than_the_guard_keeps_the_standing_estimate() {
+        // receipted on the room recordings: 1–4-row detection runs are the
+        // tail's shape (room B recorded gain_new = −2.21 on a 4-row run where
+        // normal gains are ~0.02). Under the guard the re-estimate is refused:
+        // the standing estimate is kept and the reading says insufficient data —
+        // whatever the residuals carry, nothing explodes.
+        for rows in 1..MIN_RUN_ROWS {
+            let run: Vec<(f64, f64, f64, f64)> = (0..rows)
+                .map(|i| (i as f64, 0.0, 5.0, 1e-4))
+                .collect();
+            let r = gain_reestimate(0.02, &run);
+            assert!(r.insufficient_data, "{rows} rows must be refused");
+            assert_eq!(
+                r.gain_new, 0.02,
+                "{rows} rows: the standing estimate is kept"
+            );
+            assert!(r.gain_new.is_finite(), "{rows} rows: no explosion");
+        }
+    }
+
+    #[test]
+    fn a_run_at_the_guard_is_trusted_and_computed() {
+        // room A's REAL alarm #1 had exactly 5 rows — at N = 5 it stays trusted,
+        // so the guard costs no real alarm its reading. (The threshold is
+        // PROPOSED, not ruled: it interacts with real alarms and cannot be
+        // tuned on n=2.)
+        let run: Vec<(f64, f64, f64, f64)> = vec![
+            (0.0, 0.0, 0.10, 1.0),
+            (1.0, 0.0, -0.20, 2.0),
+            (2.0, 0.0, 0.30, 1.0),
+            (3.0, 0.0, 0.05, 3.0),
+            (4.0, 0.0, -0.15, 2.0),
+        ];
+        let r = gain_reestimate(0.02, &run);
+        assert!(!r.insufficient_data, "exactly 5 rows meet the guard");
+        let denom: f64 = run.iter().map(|s| s.3 * s.3).sum();
+        let numer: f64 = run.iter().map(|s| s.3 * s.2).sum();
+        assert_eq!(
+            r.gain_new,
+            0.02 + numer / denom.max(MIN_RUN_ROWS as f64 * CLICK_GRID_VARIANCE)
+        );
+    }
+
+    #[test]
+    fn the_denominator_floor_bounds_a_barely_moving_dial() {
+        // at/above the guard, a run whose dial barely moved apart from the
+        // others: unfloored the least squares explodes (numer/denom ~ 5e4
+        // here); floored at the rows' own click-grid variance it cannot.
+        let run: Vec<(f64, f64, f64, f64)> =
+            (0..6).map(|i| (i as f64, 0.0, 5.0, 1e-4)).collect();
+        let denom: f64 = run.iter().map(|s| s.3 * s.3).sum();
+        let numer: f64 = run.iter().map(|s| s.3 * s.2).sum();
+        assert!(
+            numer / denom > 100.0,
+            "unfloored this explodes: {}",
+            numer / denom
+        );
+        let r = gain_reestimate(0.02, &run);
+        assert!(!r.insufficient_data);
+        let floored = denom.max(6.0 * CLICK_GRID_VARIANCE);
+        assert_eq!(r.gain_new, 0.02 + numer / floored);
+        assert!(
+            (r.gain_new - 0.02).abs() < 1.0,
+            "no explosion: {}",
+            r.gain_new
+        );
+    }
+
+    #[test]
+    fn a_guarded_alarms_line_marks_the_reading_insufficient_data() {
+        // patch 2 §1's mark, on the info line beside the gains: the standing
+        // estimate is kept and the line says why — the alarm stands counted
+        let w = Wants::default();
+        let stream = until(&flipped(2.0, 456.0, 420.0), 450.0);
+        let ga = alarm_group(&stream, "g", &tender(N - 1), None, &w, 1.0).unwrap();
+        let a = crossings(&ga).remove(0);
+        let plain = alarm_line(&a);
+        assert!(!plain.contains("insufficient data"), "{plain}");
+        let guarded = Alarm {
+            gain_insufficient_data: true,
+            run_samples: MIN_RUN_ROWS - 1,
+            gain_new: a.gain_old,
+            ..a.clone()
+        };
+        let line = alarm_line(&guarded);
+        assert!(
+            line.contains(&format!(
+                "gain reading insufficient data: {} rows < {}",
+                MIN_RUN_ROWS - 1,
+                MIN_RUN_ROWS
+            )),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!("gain {:.5} -> {:.5}", a.gain_old, a.gain_old)),
+            "the standing estimate is kept on the line: {line}"
+        );
+    }
+
+    #[test]
+    fn the_diag_line_carries_the_run_the_denominator_and_the_yardstick() {
+        // patch 2 §3: per spoken alarm, the detection-run length, the
+        // least-squares denominator and the σ yardstick (unit × √excitation) —
+        // so relative σ values convert back to absolute ones and short-run
+        // artifacts are read directly, not inferred
+        let w = Wants::default();
+        let stream = until(&flipped(2.0, 456.0, 420.0), 450.0);
+        let ga = alarm_group(&stream, "g", &tender(N - 1), None, &w, 1.0).unwrap();
+        let a = crossings(&ga).remove(0);
+        let line = attribution_diag_line(&a);
+        assert!(line.contains(&format!("run {} ", a.run_samples)), "{line}");
+        assert!(
+            line.contains(&format!("denom {:.6e}", a.gain_denom)),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!("yardstick {:.6e}", a.sigma * a.excitation)),
+            "{line}"
+        );
+        assert!(!line.contains("insufficient-data"), "{line}");
+        let guarded = Alarm {
+            gain_insufficient_data: true,
+            ..a.clone()
+        };
+        let line = attribution_diag_line(&guarded);
+        assert!(line.contains("gain-reading insufficient-data"), "{line}");
     }
 
     #[test]
