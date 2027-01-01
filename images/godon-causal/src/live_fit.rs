@@ -1075,6 +1075,31 @@ fn attr_verdict(within: bool, manifested: bool) -> AttrVerdict {
     }
 }
 
+/// The run's gain re-estimate over [since, the window's end): the least-squares
+/// change on the dial's own movement, on top of the standing estimate — the
+/// exact value the change implies, no centre in it. Extracted pure (patch 2
+/// prep) so the short-run guard's tests pin the arithmetic itself rather than
+/// a fixture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GainReading {
+    /// The gain the run implies, on top of `gain_old`.
+    pub gain_new: f64,
+    /// The least-squares denominator Σ(dial²) over the run.
+    pub denom: f64,
+}
+
+/// `run` holds the fed samples in order: (t, z, the partial residual, the
+/// dial's partialled movement).
+pub fn gain_reestimate(gain_old: f64, run: &[(f64, f64, f64, f64)]) -> GainReading {
+    let denom: f64 = run.iter().map(|s| s.3 * s.3).sum();
+    let gain_new = if denom > 0.0 {
+        gain_old + run.iter().map(|s| s.3 * s.2).sum::<f64>() / denom
+    } else {
+        f64::NAN
+    };
+    GainReading { gain_new, denom }
+}
+
 /// What one relationship's alarm says at one evaluation.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Alarm {
@@ -1903,12 +1928,7 @@ pub fn alarm_group_with(
                 let dz = run.iter().map(|s| s.1).sum::<f64>() / n;
                 // the run's gain change by least squares on the dial's own movement:
                 // the exact value the change implies, no centre in it
-                let denom: f64 = run.iter().map(|s| s.3 * s.3).sum();
-                let gain_new = if denom > 0.0 {
-                    gain_old + run.iter().map(|s| s.3 * s.2).sum::<f64>() / denom
-                } else {
-                    f64::NAN
-                };
+                let gain_new = gain_reestimate(gain_old, run).gain_new;
                 // THE ATTRIBUTION (the known taps, ruled 2026-12-28): the room
                 // answers the dial late — re-running the identical scoring with
                 // the dial's column shifted by the pair's own derived lag
@@ -4295,6 +4315,31 @@ mod tests {
         assert_eq!(attr_verdict(false, true), AttrVerdict::OverAllowance);
         assert_eq!(attr_verdict(false, false), AttrVerdict::OverAllowance);
         assert_eq!(attr_verdict(true, false), AttrVerdict::ManifestEmpty);
+    }
+
+    #[test]
+    fn the_gain_reestimate_is_the_runs_own_least_squares() {
+        // the extraction is verbatim: a run whose dial moved carries the exact
+        // least-squares change on top of the standing estimate
+        let run: Vec<(f64, f64, f64, f64)> = vec![
+            (0.0, 0.0, 0.10, 1.0),
+            (1.0, 0.0, -0.20, 2.0),
+            (2.0, 0.0, 0.30, 1.0),
+            (3.0, 0.0, 0.05, 3.0),
+            (4.0, 0.0, -0.15, 2.0),
+        ];
+        let denom: f64 = run.iter().map(|s| s.3 * s.3).sum();
+        let numer: f64 = run.iter().map(|s| s.3 * s.2).sum();
+        let r = gain_reestimate(0.02, &run);
+        assert_eq!(r.denom, denom);
+        assert_eq!(r.gain_new, 0.02 + numer / denom);
+        // a run whose dial did not move apart from the others has no
+        // denominator: the re-estimate cannot speak (NaN), as before
+        let still: Vec<(f64, f64, f64, f64)> =
+            (0..5).map(|i| (i as f64, 0.0, 1.0, 0.0)).collect();
+        let r = gain_reestimate(0.02, &still);
+        assert_eq!(r.denom, 0.0);
+        assert!(r.gain_new.is_nan());
     }
 
     #[test]
